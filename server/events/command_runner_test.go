@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/runatlantis/atlantis/server/core/boltdb"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
@@ -1881,6 +1882,14 @@ type failUnlockByPullLocker struct {
 
 func (l failUnlockByPullLocker) TryLock(models.Project, string, models.PullRequest, models.User) (locking.TryLockResponse, error) {
 	return locking.TryLockResponse{}, nil
+}
+
+func (l failUnlockByPullLocker) TryLockWithTTL(models.Project, string, models.PullRequest, models.User, time.Duration) (locking.TryLockResponse, error) {
+	return locking.TryLockResponse{}, nil
+}
+
+func (l failUnlockByPullLocker) UnlockExpiredLocks() ([]models.ProjectLock, error) {
+	return nil, nil
 }
 
 func (l failUnlockByPullLocker) Unlock(string) (*models.ProjectLock, error) {

@@ -83,16 +83,22 @@ func (l *LocksController) GetLock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	owner, repo := models.SplitRepoFullName(lock.Project.RepoFullName)
+	var expiresAtFormatted string
+	if !lock.ExpiresAt.IsZero() {
+		expiresAtFormatted = lock.ExpiresAt.Format("2006-01-02 15:04:05")
+	}
 	viewData := web_templates.LockDetailData{
-		LockKeyEncoded:  id,
-		LockKey:         idUnencoded,
-		PullRequestLink: lock.Pull.URL,
-		LockedBy:        lock.Pull.Author,
-		Workspace:       lock.Workspace,
-		AtlantisVersion: l.AtlantisVersion,
-		CleanedBasePath: l.AtlantisURL.Path,
-		RepoOwner:       owner,
-		RepoName:        repo,
+		LockKeyEncoded:     id,
+		LockKey:            idUnencoded,
+		PullRequestLink:    lock.Pull.URL,
+		LockedBy:           lock.Pull.Author,
+		Workspace:          lock.Workspace,
+		ExpiresAt:          lock.ExpiresAt,
+		ExpiresAtFormatted: expiresAtFormatted,
+		AtlantisVersion:    l.AtlantisVersion,
+		CleanedBasePath:    l.AtlantisURL.Path,
+		RepoOwner:          owner,
+		RepoName:           repo,
 	}
 
 	err = l.LockDetailTemplate.Execute(w, viewData)

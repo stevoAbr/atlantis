@@ -1550,3 +1550,127 @@ func TestPullStatus_PlanHashPreservedAcrossLaterResults(t *testing.T) {
 	Ok(t, err)
 	Equals(t, replanHash, status.Projects[0].PlanHash)
 }
+
+func TestLockExpiry_PersistenceRefreshFilteringAndAtomicUnlock(t *testing.T) {
+	s := miniredis.RunT(t)
+	rdb := newTestRedis(s)
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+	rdb.SetClock(func() time.Time { return now })
+
+	// Global command lock should never be affected by UnlockExpiredLocks.
+	_, err := rdb.LockCommand(command.Apply, base)
+	Ok(t, err)
+
+	expiringLock := models.ProjectLock{
+		Project:   models.NewProject("owner/repo", "dir1", "p1"),
+		Workspace: "default",
+		Pull:      models.PullRequest{Num: 1, HeadCommit: "sha1", BaseRepo: models.Repo{FullName: "owner/repo"}},
+		User:      models.User{Username: "alice"},
+		Time:      base,
+		ExpiresAt: base.Add(1 * time.Hour),
+	}
+	acquired, curr, err := rdb.TryLock(expiringLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+	Assert(t, curr.ExpiresAt.Equal(base.Add(1*time.Hour)), "expected ExpiresAt to be stored")
+
+	noTTLLock := models.ProjectLock{
+		Project:   models.NewProject("owner/repo", "dir2", "p2"),
+		Workspace: "default",
+		Pull:      models.PullRequest{Num: 2, HeadCommit: "sha2", BaseRepo: models.Repo{FullName: "owner/repo"}},
+		User:      models.User{Username: "bob"},
+		Time:      base,
+	}
+	acquired, _, err = rdb.TryLock(noTTLLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	// Same PR re-plan refreshes Time, ExpiresAt, User, and Pull.HeadCommit via CAS.
+	now = base.Add(30 * time.Minute)
+	refreshed := expiringLock
+	refreshed.Time = now
+	refreshed.ExpiresAt = now.Add(1 * time.Hour)
+	refreshed.Pull.HeadCommit = "sha1-v2"
+	refreshed.User.Username = "alice-replan"
+	acquired, curr, err = rdb.TryLock(refreshed)
+	Ok(t, err)
+	Equals(t, true, acquired)
+	Equals(t, "sha1-v2", curr.Pull.HeadCommit)
+
+	got, err := rdb.GetLock(expiringLock.Project, "default")
+	Ok(t, err)
+	Assert(t, got != nil, "expected lock to still be active")
+	Equals(t, "sha1-v2", got.Pull.HeadCommit)
+	Equals(t, "alice-replan", got.User.Username)
+	Assert(t, got.ExpiresAt.Equal(base.Add(90*time.Minute)), "expected refreshed ExpiresAt")
+
+	// Different PR cannot overwrite non-expired lock.
+	otherPR := expiringLock
+	otherPR.Pull.Num = 99
+	acquired, curr, err = rdb.TryLock(otherPR)
+	Ok(t, err)
+	Equals(t, false, acquired)
+	Equals(t, 1, curr.Pull.Num)
+
+	// UnlockIfExpired does nothing before expiry.
+	popped, err := rdb.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", base.Add(89*time.Minute))
+	Ok(t, err)
+	Assert(t, popped == nil, "should not unlock before expiry")
+
+	// Advance clock to exact expiry boundary (90m).
+	now = base.Add(90 * time.Minute)
+
+	// GetLock and List filter out expired lock while preserving metadata in Redis until reaped.
+	got, err = rdb.GetLock(expiringLock.Project, "default")
+	Ok(t, err)
+	Assert(t, got == nil, "expected GetLock to filter expired lock")
+
+	listed, err := rdb.List()
+	Ok(t, err)
+	Equals(t, 1, len(listed))
+	Equals(t, 2, listed[0].Pull.Num)
+
+	// UnlockIfExpired atomically pops expired lock once; second call returns nil.
+	popped, err = rdb.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", now)
+	Ok(t, err)
+	Assert(t, popped != nil, "expected UnlockIfExpired to return expired lock")
+	Equals(t, 1, popped.Pull.Num)
+
+	poppedAgain, err := rdb.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", now)
+	Ok(t, err)
+	Assert(t, poppedAgain == nil, "expected second UnlockIfExpired to return nil")
+
+	// Add another expired lock and active lock; UnlockExpiredLocks only removes expired lock.
+	expiring2 := expiringLock
+	expiring2.Project = models.NewProject("owner/repo", "dir3", "p3")
+	expiring2.ExpiresAt = now.Add(-1 * time.Second)
+	acquired, _, err = rdb.TryLock(expiring2)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	activeLock := expiringLock
+	activeLock.Project = models.NewProject("owner/repo", "dir4", "p4")
+	activeLock.ExpiresAt = now.Add(10 * time.Minute)
+	acquired, _, err = rdb.TryLock(activeLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	reaped, err := rdb.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 1, len(reaped))
+	Equals(t, "dir3", reaped[0].Project.Path)
+
+	reaped2, err := rdb.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 0, len(reaped2))
+
+	listed, err = rdb.List()
+	Ok(t, err)
+	Equals(t, 2, len(listed))
+
+	cmdLock, err := rdb.CheckCommandLock(command.Apply)
+	Ok(t, err)
+	Assert(t, cmdLock != nil && cmdLock.IsLocked(), "global apply lock should be unaffected")
+}

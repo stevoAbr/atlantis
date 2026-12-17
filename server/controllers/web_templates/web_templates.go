@@ -39,14 +39,16 @@ type TemplateWriter interface {
 
 // LockIndexData holds the fields needed to display the index view for locks.
 type LockIndexData struct {
-	LockPath      string
-	RepoFullName  string
-	PullNum       int
-	Path          string
-	Workspace     string
-	LockedBy      string
-	Time          time.Time
-	TimeFormatted string
+	LockPath           string
+	RepoFullName       string
+	PullNum            int
+	Path               string
+	Workspace          string
+	LockedBy           string
+	Time               time.Time
+	TimeFormatted      string
+	ExpiresAt          time.Time
+	ExpiresAtFormatted string
 }
 
 // ApplyLockData holds the fields to display in the index view
@@ -74,14 +76,16 @@ var IndexTemplate = templates.Lookup(templateFileNames["index"])
 
 // LockDetailData holds the fields needed to display the lock detail view.
 type LockDetailData struct {
-	LockKeyEncoded  string
-	LockKey         string
-	RepoOwner       string
-	RepoName        string
-	PullRequestLink string
-	LockedBy        string
-	Workspace       string
-	AtlantisVersion string
+	LockKeyEncoded     string
+	LockKey            string
+	RepoOwner          string
+	RepoName           string
+	PullRequestLink    string
+	LockedBy           string
+	Workspace          string
+	ExpiresAt          time.Time
+	ExpiresAtFormatted string
+	AtlantisVersion    string
 	// CleanedBasePath is the path Atlantis is accessible at externally. If
 	// not using a path-based proxy, this will be an empty string. Never ends
 	// in a '/' (hence "cleaned").

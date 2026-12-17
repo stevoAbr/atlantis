@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/runatlantis/atlantis/server/events/command"
 	"github.com/runatlantis/atlantis/server/logging"
@@ -94,6 +95,7 @@ type UserConfig struct {
 	IncludeGitUntrackedFiles        bool   `mapstructure:"include-git-untracked-files"`
 	APISecret                       string `mapstructure:"api-secret"`
 	HidePrevPlanComments            bool   `mapstructure:"hide-prev-plan-comments"`
+	LockTTL                         string `mapstructure:"lock-ttl"`
 	LockingDBType                   string `mapstructure:"locking-db-type"`
 	LogLevel                        string `mapstructure:"log-level"`
 	MarkdownTemplateOverridesDir    string `mapstructure:"markdown-template-overrides-dir"`
@@ -259,4 +261,20 @@ func (u UserConfig) ToLogLevel() logging.LogLevel {
 		return logging.Error
 	}
 	return logging.Info
+}
+
+// ParseLockTTL parses and validates the configured --lock-ttl duration.
+// An empty string or "0" / "0s" returns 0, nil (lock expiry disabled).
+func (u UserConfig) ParseLockTTL() (time.Duration, error) {
+	if u.LockTTL == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(u.LockTTL)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --lock-ttl %q: %w", u.LockTTL, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid --lock-ttl %q: must be non-negative", u.LockTTL)
+	}
+	return d, nil
 }

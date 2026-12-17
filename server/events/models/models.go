@@ -318,6 +318,15 @@ type ProjectLock struct {
 	Workspace string
 	// Time is the time at which the lock was first created.
 	Time time.Time
+	// ExpiresAt is the time at which this lock expires. A zero value means the
+	// lock does not expire.
+	ExpiresAt time.Time `json:"ExpiresAt,omitempty"`
+}
+
+// IsExpired reports whether the lock has an expiration time that has passed
+// at or before now.
+func (p ProjectLock) IsExpired(now time.Time) bool {
+	return !p.ExpiresAt.IsZero() && !now.Before(p.ExpiresAt)
 }
 
 // Project represents a Terraform project. Since there may be multiple

@@ -5,6 +5,7 @@ package raw_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/runatlantis/atlantis/server/core/config/raw"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
@@ -23,15 +24,38 @@ func TestRepoLocks_UnmarshalYAML(t *testing.T) {
 			input:       "",
 			exp: raw.RepoLocks{
 				Mode: nil,
+				TTL:  nil,
+			},
+		},
+		{
+			description: "mode only",
+			input: `
+mode: on_plan
+`,
+			exp: raw.RepoLocks{
+				Mode: &repoLocksOnPlan,
+				TTL:  nil,
+			},
+		},
+		{
+			description: "ttl only",
+			input: `
+ttl: 2h30m
+`,
+			exp: raw.RepoLocks{
+				Mode: nil,
+				TTL:  String("2h30m"),
 			},
 		},
 		{
 			description: "all fields set",
 			input: `
 mode: on_plan
+ttl: 24h
 `,
 			exp: raw.RepoLocks{
 				Mode: &repoLocksOnPlan,
+				TTL:  String("24h"),
 			},
 		},
 	}
@@ -89,6 +113,48 @@ func TestRepoLocks_Validate(t *testing.T) {
 			},
 			errContains: String("valid value"),
 		},
+		{
+			description: "valid ttl duration",
+			input: raw.RepoLocks{
+				TTL: String("24h"),
+			},
+			errContains: nil,
+		},
+		{
+			description: "valid ttl zero disables expiry",
+			input: raw.RepoLocks{
+				TTL: String("0s"),
+			},
+			errContains: nil,
+		},
+		{
+			description: "valid ttl bare zero disables expiry",
+			input: raw.RepoLocks{
+				TTL: String("0"),
+			},
+			errContains: nil,
+		},
+		{
+			description: "empty ttl rejected",
+			input: raw.RepoLocks{
+				TTL: String(""),
+			},
+			errContains: String("valid Go duration"),
+		},
+		{
+			description: "malformed ttl rejected",
+			input: raw.RepoLocks{
+				TTL: String("invalid"),
+			},
+			errContains: String("invalid duration"),
+		},
+		{
+			description: "negative ttl rejected",
+			input: raw.RepoLocks{
+				TTL: String("-5m"),
+			},
+			errContains: String("non-negative"),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.description, func(t *testing.T) {
@@ -103,6 +169,8 @@ func TestRepoLocks_Validate(t *testing.T) {
 
 func TestRepoLocks_ToValid(t *testing.T) {
 	repoLocksOnApply := valid.RepoLocksOnApplyMode
+	twoHours := 2 * time.Hour
+	zeroDur := time.Duration(0)
 	cases := []struct {
 		description string
 		input       raw.RepoLocks
@@ -114,12 +182,43 @@ func TestRepoLocks_ToValid(t *testing.T) {
 			exp:         &valid.DefaultRepoLocks,
 		},
 		{
-			description: "value set",
+			description: "mode set only",
 			input: raw.RepoLocks{
 				Mode: &repoLocksOnApply,
 			},
 			exp: &valid.RepoLocks{
 				Mode: valid.RepoLocksOnApplyMode,
+			},
+		},
+		{
+			description: "ttl set only leaves mode empty for inheritance",
+			input: raw.RepoLocks{
+				TTL: String("2h"),
+			},
+			exp: &valid.RepoLocks{
+				Mode: "",
+				TTL:  &twoHours,
+			},
+		},
+		{
+			description: "ttl set to 0s explicitly disables ttl",
+			input: raw.RepoLocks{
+				TTL: String("0s"),
+			},
+			exp: &valid.RepoLocks{
+				Mode: "",
+				TTL:  &zeroDur,
+			},
+		},
+		{
+			description: "both mode and ttl set",
+			input: raw.RepoLocks{
+				Mode: &repoLocksOnApply,
+				TTL:  String("2h"),
+			},
+			exp: &valid.RepoLocks{
+				Mode: valid.RepoLocksOnApplyMode,
+				TTL:  &twoHours,
 			},
 		},
 	}

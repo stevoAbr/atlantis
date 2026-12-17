@@ -25,6 +25,27 @@ var ctx = context.Background()
 // RedisDB is a database using Redis 6+
 type RedisDB struct { // nolint: revive
 	client redis.Cmdable
+	now    func() time.Time
+}
+
+// SetClock overrides the clock used for expiry checks (intended for tests).
+func (r *RedisDB) SetClock(fn func() time.Time) {
+	r.now = fn
+}
+
+func (r *RedisDB) currentTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func normalizeLockTimes(l *models.ProjectLock) {
+	// need to set it to Local after deserialization due to https://github.com/golang/go/issues/19486
+	l.Time = l.Time.Local()
+	if !l.ExpiresAt.IsZero() {
+		l.ExpiresAt = l.ExpiresAt.Local()
+	}
 }
 
 const (
@@ -48,6 +69,20 @@ const unlockIfOwnedByPullScript = "" +
 	"\n" +
 	"redis.call(\"DEL\", KEYS[1])\n" +
 	"return value\n"
+
+const deleteIfEqualScript = "" +
+	"if redis.call(\"GET\", KEYS[1]) == ARGV[1] then\n" +
+	"  redis.call(\"DEL\", KEYS[1])\n" +
+	"  return 1\n" +
+	"end\n" +
+	"return 0\n"
+
+const setIfEqualScript = "" +
+	"if redis.call(\"GET\", KEYS[1]) == ARGV[1] then\n" +
+	"  redis.call(\"SET\", KEYS[1], ARGV[2])\n" +
+	"  return 1\n" +
+	"end\n" +
+	"return 0\n"
 
 // Config holds configuration for Redis connections.
 type Config struct {
@@ -203,25 +238,52 @@ func NewWithClient(client *redis.Client, _ string, _ string) (*RedisDB, error) {
 func (r *RedisDB) TryLock(newLock models.ProjectLock) (bool, models.ProjectLock, error) {
 	var currLock models.ProjectLock
 	key := r.lockKey(newLock.Project, newLock.Workspace)
-	newLockSerialized, _ := json.Marshal(newLock)
+	newLockSerialized, err := json.Marshal(newLock)
+	if err != nil {
+		return false, currLock, fmt.Errorf("serializing lock: %w", err)
+	}
 
-	val, err := r.client.Get(ctx, key).Result()
-	// if there is no run at that key then we're free to create the lock
-	if err == redis.Nil {
-		err := r.client.Set(ctx, key, newLockSerialized, 0).Err()
+	const maxAttempts = 5
+	for range maxAttempts {
+		ok, err := r.client.SetNX(ctx, key, newLockSerialized, 0).Result()
 		if err != nil {
 			return false, currLock, fmt.Errorf("db transaction failed: %w", err)
 		}
-		return true, newLock, nil
-	} else if err != nil {
-		// otherwise the lock fails, return to caller the run that's holding the lock
-		return false, currLock, fmt.Errorf("db transaction failed: %w", err)
+		if ok {
+			return true, newLock, nil
+		}
+
+		val, err := r.client.Get(ctx, key).Result()
+		if err == redis.Nil {
+			// Lock was removed concurrently; retry acquiring.
+			continue
+		}
+		if err != nil {
+			return false, currLock, fmt.Errorf("db transaction failed: %w", err)
+		}
+
+		currLock = models.ProjectLock{}
+		if err := json.Unmarshal([]byte(val), &currLock); err != nil {
+			return false, currLock, fmt.Errorf("failed to deserialize current lock: %w", err)
+		}
+		normalizeLockTimes(&currLock)
+
+		if currLock.Pull.Num == newLock.Pull.Num && currLock.Pull.BaseRepo.VCSHost == newLock.Pull.BaseRepo.VCSHost {
+			// Same PR re-plan: atomically refresh lock metadata and TTL via CAS.
+			updated, err := r.client.Eval(ctx, setIfEqualScript, []string{key}, val, string(newLockSerialized)).Int64()
+			if err != nil {
+				return false, currLock, fmt.Errorf("db transaction failed: %w", err)
+			}
+			if updated == 1 {
+				return true, newLock, nil
+			}
+			// Value changed concurrently; retry.
+			continue
+		}
+		return false, currLock, nil
 	}
 
-	if err := json.Unmarshal([]byte(val), &currLock); err != nil {
-		return false, currLock, fmt.Errorf("failed to deserialize current lock: %w", err)
-	}
-	return false, currLock, nil
+	return false, currLock, errors.New("db transaction failed: lock contention exceeded retries")
 }
 
 // Unlock attempts to unlock the project and workspace.
@@ -274,15 +336,23 @@ func (r *RedisDB) UnlockIfOwnedByPull(project models.Project, workspace string, 
 // List lists all current locks.
 func (r *RedisDB) List() ([]models.ProjectLock, error) {
 	var locks []models.ProjectLock
+	now := r.currentTime()
 	iter := r.client.Scan(ctx, 0, "pr*", 0).Iterator()
 	for iter.Next(ctx) {
 		var lock models.ProjectLock
 		val, err := r.client.Get(ctx, iter.Val()).Result()
+		if err == redis.Nil {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("db transaction failed: %w", err)
 		}
 		if err := json.Unmarshal([]byte(val), &lock); err != nil {
 			return locks, fmt.Errorf("failed to deserialize lock at key '%s': %w", iter.Val(), err)
+		}
+		normalizeLockTimes(&lock)
+		if lock.IsExpired(now) {
+			continue
 		}
 		locks = append(locks, lock)
 	}
@@ -291,6 +361,72 @@ func (r *RedisDB) List() ([]models.ProjectLock, error) {
 	}
 
 	return locks, nil
+}
+
+// UnlockExpiredLocks atomically deletes each expired lock via Lua CAS and
+// returns the locks that were deleted by this call.
+func (r *RedisDB) UnlockExpiredLocks(now time.Time) ([]models.ProjectLock, error) {
+	var expired []models.ProjectLock
+	iter := r.client.Scan(ctx, 0, "pr*", 0).Iterator()
+	for iter.Next(ctx) {
+		key := iter.Val()
+		val, err := r.client.Get(ctx, key).Result()
+		if err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			return expired, fmt.Errorf("db transaction failed: %w", err)
+		}
+		var lock models.ProjectLock
+		if err := json.Unmarshal([]byte(val), &lock); err != nil {
+			return expired, fmt.Errorf("deserializing lock at key %q: %w", key, err)
+		}
+		normalizeLockTimes(&lock)
+		if !lock.IsExpired(now) {
+			continue
+		}
+		deleted, err := r.client.Eval(ctx, deleteIfEqualScript, []string{key}, val).Int64()
+		if err != nil {
+			return expired, fmt.Errorf("db transaction failed: %w", err)
+		}
+		if deleted == 1 {
+			expired = append(expired, lock)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return expired, fmt.Errorf("db transaction failed: %w", err)
+	}
+	return expired, nil
+}
+
+// UnlockIfExpired atomically deletes the lock for project/workspace via Lua CAS
+// only if it is expired at or before now, returning the deleted lock or nil.
+func (r *RedisDB) UnlockIfExpired(_ models.Repo, project models.Project, workspace string, now time.Time) (*models.ProjectLock, error) {
+	key := r.lockKey(project, workspace)
+	val, err := r.client.Get(ctx, key).Result()
+	if err == redis.Nil {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("db transaction failed: %w", err)
+	}
+
+	var lock models.ProjectLock
+	if err := json.Unmarshal([]byte(val), &lock); err != nil {
+		return nil, fmt.Errorf("deserializing lock at key %q: %w", key, err)
+	}
+	normalizeLockTimes(&lock)
+	if !lock.IsExpired(now) {
+		return nil, nil
+	}
+
+	deleted, err := r.client.Eval(ctx, deleteIfEqualScript, []string{key}, val).Int64()
+	if err != nil {
+		return nil, fmt.Errorf("db transaction failed: %w", err)
+	}
+	if deleted == 1 {
+		return &lock, nil
+	}
+	return nil, nil
 }
 
 // GetLock returns a pointer to the lock for that project and workspace.
@@ -309,8 +445,10 @@ func (r *RedisDB) GetLock(project models.Project, workspace string) (*models.Pro
 	if err := json.Unmarshal([]byte(val), &lock); err != nil {
 		return nil, fmt.Errorf("deserializing lock at key %q: %w", key, err)
 	}
-	// need to set it to Local after deserialization due to https://github.com/golang/go/issues/19486
-	lock.Time = lock.Time.Local()
+	normalizeLockTimes(&lock)
+	if lock.IsExpired(r.currentTime()) {
+		return nil, nil
+	}
 	return &lock, nil
 }
 

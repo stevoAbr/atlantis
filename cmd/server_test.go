@@ -110,6 +110,7 @@ var testFlags = map[string]any{
 	IncludeGitUntrackedFiles:         false,
 	LanguageFlag:                     "es",
 	LanguageConfigFileFlag:           "",
+	LockTTLFlag:                      "24h",
 	LockingDBType:                    "boltdb",
 	LogLevelFlag:                     "debug",
 	MarkdownTemplateOverridesDirFlag: "/path2",
@@ -1632,6 +1633,38 @@ func TestDurableStorageExperiments(t *testing.T) {
 			if !strings.Contains(tc.config, "sqlite") && !strings.Contains(strings.Join(tc.args, " "), "sqlite") && !strings.Contains(strings.Join(tc.args, " "), "--locking-db-type") {
 				Equals(t, "boltdb", passedConfig.LockingDBType)
 			}
+		})
+	}
+}
+
+func TestExecute_ValidateLockTTL(t *testing.T) {
+	cases := []struct {
+		name    string
+		val     string
+		wantErr string
+	}{
+		{name: "empty disables ttl", val: ""},
+		{name: "zero disables ttl", val: "0"},
+		{name: "zero seconds disables ttl", val: "0s"},
+		{name: "hours", val: "24h"},
+		{name: "minutes", val: "30m"},
+		{name: "compound duration", val: "2h30m"},
+		{name: "invalid string", val: "not-a-duration", wantErr: "invalid --lock-ttl"},
+		{name: "negative duration", val: "-1h", wantErr: "must be non-negative"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := setupWithDefaults(map[string]any{
+				LockTTLFlag: tc.val,
+			}, t)
+			err := c.Execute()
+			if tc.wantErr != "" {
+				ErrContains(t, tc.wantErr, err)
+				return
+			}
+			Ok(t, err)
+			Equals(t, tc.val, passedConfig.LockTTL)
 		})
 	}
 }

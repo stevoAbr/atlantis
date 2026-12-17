@@ -250,3 +250,258 @@ func publicLock(lock models.ProjectLock) models.ProjectLock {
 	lock.Pull.BaseRepo.SanitizedCloneURL = u.String()
 	return lock
 }
+
+func TestLockExpiry_PersistenceRefreshFilteringAndAtomicDiscard(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 500000000, time.UTC)
+	now := base
+	s.SetClock(func() time.Time { return now })
+
+	// Global command lock should never be affected by UnlockExpiredLocks.
+	_, err := s.LockCommand(command.Apply, base)
+	Ok(t, err)
+
+	// Acquire lock with 1h TTL and record a planned project status.
+	want := fixture()
+	want.Time = base
+	want.ExpiresAt = base.Add(1 * time.Hour)
+	acquired, _, err := s.TryLock(want)
+	Ok(t, err)
+	Assert(t, acquired, "expected lock to be acquired")
+
+	planned := result("network")
+	planned.Command = command.Plan
+	_, err = s.UpdatePullWithResults(want.Pull, []command.ProjectResult{planned})
+	Ok(t, err)
+
+	// Reopen database to verify ExpiresAt persists across restart (migration 00002_lock_expiry.sql).
+	Ok(t, s.Close())
+	s = openStore(t, dir)
+	s.SetClock(func() time.Time { return now })
+
+	got, err := s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil, "expected persisted lock")
+	Assert(t, got.ExpiresAt.Equal(want.ExpiresAt), "expected persisted ExpiresAt %v, got %v", want.ExpiresAt, got.ExpiresAt)
+
+	// Lock without TTL on another project.
+	noTTL := fixture()
+	noTTL.Project = models.NewProject(noTTL.Pull.BaseRepo.FullName, "env/staging", "app")
+	noTTL.Pull.Num = 43
+	noTTL.Time = base
+	noTTL.ExpiresAt = time.Time{}
+	acquired, _, err = s.TryLock(noTTL)
+	Ok(t, err)
+	Assert(t, acquired, "expected no-TTL lock to be acquired")
+
+	// Same PR re-plan refreshes revision, user, teams, created_at, and expires_at.
+	now = base.Add(30 * time.Minute)
+	refreshed := want
+	refreshed.Time = now
+	refreshed.ExpiresAt = now.Add(1 * time.Hour)
+	refreshed.Pull.HeadCommit = "second-commit"
+	refreshed.User = models.User{Username: "alice-replan", Teams: []string{"ops", "sre"}}
+	acquired, _, err = s.TryLock(refreshed)
+	Ok(t, err)
+	Assert(t, acquired, "expected same PR refresh to succeed")
+
+	got, err = s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil, "expected refreshed lock")
+	Equals(t, "second-commit", got.Pull.HeadCommit)
+	Equals(t, "alice-replan", got.User.Username)
+	Equals(t, []string{"ops", "sre"}, got.User.Teams)
+	Assert(t, got.ExpiresAt.Equal(base.Add(90*time.Minute)), "expected refreshed ExpiresAt")
+
+	// Different PR cannot overwrite non-expired lock.
+	other := want
+	other.Pull.Num = 99
+	acquired, curr, err := s.TryLock(other)
+	Ok(t, err)
+	Equals(t, false, acquired)
+	Equals(t, 42, curr.Pull.Num)
+
+	// Before expiry (1 microsecond before), lock is still active and UnlockIfExpired returns nil.
+	now = base.Add(90 * time.Minute).Add(-time.Microsecond)
+	got, err = s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil, "expected lock active 1us before expiry")
+
+	popped, err := s.UnlockIfExpired(want.Pull.BaseRepo, want.Project, want.Workspace, now)
+	Ok(t, err)
+	Assert(t, popped == nil, "should not unlock before expiry")
+
+	// At exact expiry boundary (expires_at == now), GetLockInRepo and List filter it out.
+	now = base.Add(90 * time.Minute)
+	got, err = s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got == nil, "expected GetLockInRepo to filter expired lock")
+
+	listed, err := s.List()
+	Ok(t, err)
+	Equals(t, 1, len(listed))
+	Equals(t, 43, listed[0].Pull.Num)
+
+	// UnlockIfExpired atomically pops lock and marks project_statuses DiscardedPlanStatus.
+	popped, err = s.UnlockIfExpired(want.Pull.BaseRepo, want.Project, want.Workspace, now)
+	Ok(t, err)
+	Assert(t, popped != nil, "expected UnlockIfExpired to return expired lock")
+	Equals(t, 42, popped.Pull.Num)
+
+	pullStatus, err := s.GetPullStatus(want.Pull)
+	Ok(t, err)
+	Equals(t, models.DiscardedPlanStatus, pullStatus.Projects[0].Status)
+
+	// Second UnlockIfExpired returns nil.
+	poppedAgain, err := s.UnlockIfExpired(want.Pull.BaseRepo, want.Project, want.Workspace, now)
+	Ok(t, err)
+	Assert(t, poppedAgain == nil, "expected second UnlockIfExpired to return nil")
+
+	// Add another expired lock and active lock; UnlockExpiredLocks reaps only expired and marks status discarded.
+	exp2 := fixture()
+	exp2.Project = models.NewProject(exp2.Pull.BaseRepo.FullName, "env/dev", "dev")
+	exp2.Pull.Num = 44
+	exp2.Time = now.Add(-10 * time.Minute)
+	exp2.ExpiresAt = now.Add(-1 * time.Second)
+	acquired, _, err = s.TryLock(exp2)
+	Ok(t, err)
+	Assert(t, acquired, "expected exp2 acquired")
+	_, err = s.UpdatePullWithResults(exp2.Pull, []command.ProjectResult{{RepoRelDir: "env/dev", ProjectName: "dev", Workspace: exp2.Workspace, Command: command.Plan, PlanSuccess: &models.PlanSuccess{}}})
+	Ok(t, err)
+
+	active := fixture()
+	active.Project = models.NewProject(active.Pull.BaseRepo.FullName, "env/qa", "qa")
+	active.Pull.Num = 45
+	active.Time = now
+	active.ExpiresAt = now.Add(15 * time.Minute)
+	acquired, _, err = s.TryLock(active)
+	Ok(t, err)
+	Assert(t, acquired, "expected active acquired")
+
+	reaped, err := s.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 1, len(reaped))
+	Equals(t, 44, reaped[0].Pull.Num)
+
+	exp2Status, err := s.GetPullStatus(exp2.Pull)
+	Ok(t, err)
+	Equals(t, models.DiscardedPlanStatus, exp2Status.Projects[0].Status)
+
+	// Remaining active + no-TTL locks stay intact, and global command lock stays intact.
+	listed, err = s.List()
+	Ok(t, err)
+	Equals(t, 2, len(listed))
+
+	cmdLock, err := s.CheckCommandLock(command.Apply)
+	Ok(t, err)
+	Assert(t, cmdLock != nil && cmdLock.IsLocked(), "global apply lock should be unaffected")
+
+	// Refreshing from a TTL lock to a no-TTL lock clears expires_at to NULL.
+	activeNoTTL := active
+	activeNoTTL.ExpiresAt = time.Time{}
+	acquired, _, err = s.TryLock(activeNoTTL)
+	Ok(t, err)
+	Assert(t, acquired, "expected refresh to no-TTL to succeed")
+	got, err = s.GetLockInRepo(active.Pull.BaseRepo, active.Project, active.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil && got.ExpiresAt.IsZero(), "expected ExpiresAt to be cleared to zero")
+}
+
+func TestLockExpiry_RefreshedLockNotDeletedByUnlockIfExpiredOrUnlockExpiredLocks(t *testing.T) {
+	s := openStore(t, t.TempDir())
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base.Add(2 * time.Hour)
+	s.SetClock(func() time.Time { return now })
+
+	// Lock starts expired relative to now, with a planned status.
+	want := fixture()
+	want.Time = base
+	want.ExpiresAt = base.Add(1 * time.Hour)
+	acquired, _, err := s.TryLock(want)
+	Ok(t, err)
+	Assert(t, acquired, "expected initial lock acquired")
+
+	planned := result("network")
+	planned.Command = command.Plan
+	_, err = s.UpdatePullWithResults(want.Pull, []command.ProjectResult{planned})
+	Ok(t, err)
+
+	// Same PR refreshes the lock before unlock runs.
+	refreshed := want
+	refreshed.Time = now
+	refreshed.ExpiresAt = now.Add(1 * time.Hour)
+	refreshed.Pull.HeadCommit = "refreshed-commit"
+	acquired, _, err = s.TryLock(refreshed)
+	Ok(t, err)
+	Assert(t, acquired, "expected refresh to succeed")
+
+	// Neither UnlockIfExpired nor UnlockExpiredLocks may delete the refreshed lock or discard its status.
+	popped, err := s.UnlockIfExpired(want.Pull.BaseRepo, want.Project, want.Workspace, now)
+	Ok(t, err)
+	Assert(t, popped == nil, "UnlockIfExpired must not delete refreshed lock")
+
+	reaped, err := s.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 0, len(reaped))
+
+	got, err := s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil, "refreshed lock must remain active")
+	Equals(t, "refreshed-commit", got.Pull.HeadCommit)
+
+	pullStatus, err := s.GetPullStatus(want.Pull)
+	Ok(t, err)
+	Equals(t, models.PlannedPlanStatus, pullStatus.Projects[0].Status)
+
+	// Concurrent TryLock refreshes racing with UnlockIfExpired and UnlockExpiredLocks
+	// must never delete the refreshed lock or error.
+	var wg sync.WaitGroup
+	errs := make(chan error, 30)
+	for i := range 10 {
+		wg.Add(3)
+		go func(step int) {
+			defer wg.Done()
+			next := refreshed
+			next.ExpiresAt = now.Add(time.Duration(step+1) * time.Hour)
+			ok, _, err := s.TryLock(next)
+			if err != nil {
+				errs <- err
+			} else if !ok {
+				errs <- errors.New("expected concurrent same-PR refresh to succeed")
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			popped, err := s.UnlockIfExpired(want.Pull.BaseRepo, want.Project, want.Workspace, now)
+			if err != nil {
+				errs <- err
+			} else if popped != nil {
+				errs <- errors.New("UnlockIfExpired unexpectedly deleted refreshed lock")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			reaped, err := s.UnlockExpiredLocks(now)
+			if err != nil {
+				errs <- err
+			} else if len(reaped) != 0 {
+				errs <- errors.New("UnlockExpiredLocks unexpectedly deleted refreshed lock")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		Ok(t, err)
+	}
+
+	got, err = s.GetLockInRepo(want.Pull.BaseRepo, want.Project, want.Workspace)
+	Ok(t, err)
+	Assert(t, got != nil, "refreshed lock must survive concurrent expiry checks")
+	pullStatus, err = s.GetPullStatus(want.Pull)
+	Ok(t, err)
+	Equals(t, models.PlannedPlanStatus, pullStatus.Projects[0].Status)
+}

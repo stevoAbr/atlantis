@@ -22,6 +22,8 @@ type Database interface {
 	List() ([]models.ProjectLock, error)
 	GetLock(project models.Project, workspace string) (*models.ProjectLock, error)
 	UnlockByPull(repoFullName string, pullNum int) ([]models.ProjectLock, error)
+	UnlockExpiredLocks(now time.Time) ([]models.ProjectLock, error)
+	UnlockIfExpired(repo models.Repo, project models.Project, workspace string, now time.Time) (*models.ProjectLock, error)
 	UpdateProjectStatus(pull models.PullRequest, workspace string, repoRelDir string, newStatus models.ProjectPlanStatus) error
 	GetPullStatus(pull models.PullRequest) (*models.PullStatus, error)
 	DeletePullStatus(pull models.PullRequest) error

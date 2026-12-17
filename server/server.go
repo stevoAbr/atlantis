@@ -223,11 +223,17 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 	disableApply := !slices.Contains(allowCommands, command.Apply)
 
+	defaultLockTTL, err := userConfig.ParseLockTTL()
+	if err != nil {
+		return nil, err
+	}
+
 	parserValidator := &cfg.ParserValidator{}
 
 	globalCfg := valid.NewGlobalCfgFromArgs(
 		valid.GlobalCfgArgs{
 			PolicyCheckEnabled: userConfig.EnablePolicyChecksFlag,
+			DefaultLockTTL:     defaultLockTTL,
 		})
 	if userConfig.RepoConfig != "" {
 		globalCfg, err = parserValidator.ParseGlobalCfg(userConfig.RepoConfig, globalCfg)
@@ -626,11 +632,30 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 		scheduledExecutorService.AddJob(tokenJd)
 	}
 
+	lockExpiryHandler := &events.LockExpiryHandler{
+		WorkingDir: workingDir,
+		Database:   database,
+		VCSClient:  vcsClient,
+		Durable:    durable,
+	}
+	if !userConfig.DisableRepoLocking {
+		lockExpiryReaper := &events.LockExpiryReaper{
+			Locker:  lockingClient,
+			Handler: lockExpiryHandler,
+			Logger:  logger,
+		}
+		scheduledExecutorService.AddJob(scheduled.JobDefinition{
+			Job:    lockExpiryReaper,
+			Period: events.DefaultLockExpiryReaperPeriod,
+		})
+	}
+
 	projectLocker := &events.DefaultProjectLocker{
-		Locker:         lockingClient,
-		NoOpLocker:     noOpLocker,
-		VCSClient:      vcsClient,
-		ExecutableName: userConfig.ExecutableName,
+		Locker:            lockingClient,
+		NoOpLocker:        noOpLocker,
+		VCSClient:         vcsClient,
+		ExecutableName:    userConfig.ExecutableName,
+		LockExpiryHandler: lockExpiryHandler,
 	}
 	deleteLockCommand := &events.DefaultDeleteLockCommand{
 		Locker:           lockingClient,
@@ -767,6 +792,7 @@ func NewServer(userConfig UserConfig, config Config) (*Server, error) {
 	}
 
 	deleteLockCommand.PlanStore = planStore
+	lockExpiryHandler.PlanStore = planStore
 
 	pullClosedExecutor := events.NewInstrumentedPullClosedExecutor(
 		statsScope,
@@ -1408,17 +1434,23 @@ func (s *Server) Index(w http.ResponseWriter, _ *http.Request) {
 	var lockResults []web_templates.LockIndexData
 	for id, v := range locks {
 		lockURL, _ := s.Router.Get(LockViewRouteName).URL("id", url.QueryEscape(id))
+		var expiresAtFormatted string
+		if !v.ExpiresAt.IsZero() {
+			expiresAtFormatted = v.ExpiresAt.Format("2006-01-02 15:04:05")
+		}
 		lockResults = append(lockResults, web_templates.LockIndexData{
 			// NOTE: must use .String() instead of .Path because we need the
 			// query params as part of the lock URL.
-			LockPath:      lockURL.String(),
-			RepoFullName:  v.Project.RepoFullName,
-			LockedBy:      v.Pull.Author,
-			PullNum:       v.Pull.Num,
-			Path:          v.Project.Path,
-			Workspace:     v.Workspace,
-			Time:          v.Time,
-			TimeFormatted: v.Time.Format("2006-01-02 15:04:05"),
+			LockPath:           lockURL.String(),
+			RepoFullName:       v.Project.RepoFullName,
+			LockedBy:           v.Pull.Author,
+			PullNum:            v.Pull.Num,
+			Path:               v.Project.Path,
+			Workspace:          v.Workspace,
+			Time:               v.Time,
+			TimeFormatted:      v.Time.Format("2006-01-02 15:04:05"),
+			ExpiresAt:          v.ExpiresAt,
+			ExpiresAtFormatted: expiresAtFormatted,
 		})
 	}
 

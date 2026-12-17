@@ -74,6 +74,7 @@ projects:
   repo_locking: true # deprecated: use repo_locks instead, Available since v0.17.0
   repo_locks: # Available since v0.17.0
     mode: on_plan
+    ttl: 24h
   custom_policy_check: false # Available since v0.17.0
   autoplan: # Available since v0.1.0
     when_modified: ["*.tf", "../modules/**/*.tf", ".terraform.lock.hcl"]
@@ -469,6 +470,7 @@ delete_source_branch_on_merge: false
 repo_locking: true # deprecated: use repo_locks instead
 repo_locks:
    mode: on_plan
+   ttl: 24h
 custom_policy_check: false
 autoplan:
 terraform_version: 0.11.0
@@ -545,8 +547,10 @@ Default `when_modified` patterns: `["**/*.tf*", "**/*.tofu", "**/*.tofu.json", "
 
 ```yaml
 mode: on_apply
+ttl: 24h
 ```
 
-| Key  | Type   | Default   | Required | Description                                                                                                                           |
-| ---- | ------ | --------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| mode | `Mode` | `on_plan` | no       | Whether or not repository locks are enabled for this project on plan or apply. Valid values are `disabled`, `on_plan` and `on_apply`. |
+| Key  | Type     | Default      | Required | Description                                                                                                                                                                         |
+| ---- | -------- | ------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| mode | `Mode`   | `on_plan`    | no       | Whether or not repository locks are enabled for this project on plan or apply. Valid values are `disabled`, `on_plan` and `on_apply`.                                               |
+| ttl  | `string` | inherited    | no       | Optional Go duration string after which a project lock expires (e.g. `24h`, `30m`). Set to `0s` to explicitly disable expiration. Requires `repo_locks` in `allowed_overrides`.      |

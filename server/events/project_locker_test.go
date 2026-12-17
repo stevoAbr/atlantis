@@ -7,13 +7,18 @@ package events_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
+	. "github.com/petergtz/pegomock/v4"
+	dbmocks "github.com/runatlantis/atlantis/server/core/db/mocks"
 	"github.com/runatlantis/atlantis/server/core/locking"
 	"github.com/runatlantis/atlantis/server/core/locking/mocks"
 	"github.com/runatlantis/atlantis/server/events"
+	eventmocks "github.com/runatlantis/atlantis/server/events/mocks"
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/events/vcs"
 	"github.com/runatlantis/atlantis/server/events/vcs/github"
+	vcsmocks "github.com/runatlantis/atlantis/server/events/vcs/mocks"
 	"github.com/runatlantis/atlantis/server/logging"
 	. "github.com/runatlantis/atlantis/testing"
 	"go.uber.org/mock/gomock"
@@ -37,7 +42,7 @@ func TestDefaultProjectLocker_TryLockWhenLocked(t *testing.T) {
 	lockingPull := models.PullRequest{
 		Num: 2,
 	}
-	mockLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+	mockLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 		locking.TryLockResponse{
 			LockAcquired: false,
 			CurrLock: models.ProjectLock{
@@ -47,7 +52,7 @@ func TestDefaultProjectLocker_TryLockWhenLocked(t *testing.T) {
 		},
 		nil,
 	)
-	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true)
+	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true, 0)
 	link, _ := mockClient.MarkdownPullLink(lockingPull)
 	Ok(t, err)
 	Equals(t, &events.TryLockResponse{
@@ -75,7 +80,7 @@ func TestDefaultProjectLocker_TryLockWhenLockedCustomExecutableName(t *testing.T
 	lockingPull := models.PullRequest{
 		Num: 2,
 	}
-	mockLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+	mockLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 		locking.TryLockResponse{
 			LockAcquired: false,
 			CurrLock: models.ProjectLock{
@@ -85,7 +90,7 @@ func TestDefaultProjectLocker_TryLockWhenLockedCustomExecutableName(t *testing.T
 		},
 		nil,
 	)
-	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true)
+	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true, 0)
 	link, _ := mockClient.MarkdownPullLink(lockingPull)
 	Ok(t, err)
 	Equals(t, &events.TryLockResponse{
@@ -113,7 +118,7 @@ func TestDefaultProjectLocker_TryLockWhenLockedSamePull(t *testing.T) {
 		Num: 2,
 	}
 	lockKey := "key"
-	mockLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+	mockLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 		locking.TryLockResponse{
 			LockAcquired: false,
 			CurrLock: models.ProjectLock{
@@ -124,7 +129,7 @@ func TestDefaultProjectLocker_TryLockWhenLockedSamePull(t *testing.T) {
 		nil,
 	)
 	mockLocker.EXPECT().UnlockIfOwnedByPull(expPull.BaseRepo, expProject, expWorkspace, expPull.Num).Return(nil, nil)
-	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true)
+	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true, 0)
 	Ok(t, err)
 	Equals(t, true, res.LockAcquired)
 
@@ -152,7 +157,7 @@ func TestDefaultProjectLocker_TryLockUnlocked(t *testing.T) {
 		Num: 2,
 	}
 	lockKey := "key"
-	mockLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+	mockLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 		locking.TryLockResponse{
 			LockAcquired: true,
 			CurrLock: models.ProjectLock{
@@ -163,7 +168,7 @@ func TestDefaultProjectLocker_TryLockUnlocked(t *testing.T) {
 		nil,
 	)
 	mockLocker.EXPECT().UnlockIfOwnedByPull(expPull.BaseRepo, expProject, expWorkspace, expPull.Num).Return(nil, nil)
-	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true)
+	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, true, 0)
 	Ok(t, err)
 	Equals(t, true, res.LockAcquired)
 
@@ -190,7 +195,7 @@ func TestDefaultProjectLocker_TryLockRepoLockingDisabledUnlockUsesNoOpLocker(t *
 	expUser := models.User{}
 	lockKey := "key"
 
-	mockNoOpLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+	mockNoOpLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 		locking.TryLockResponse{
 			LockAcquired: true,
 			CurrLock:     models.ProjectLock{},
@@ -200,7 +205,7 @@ func TestDefaultProjectLocker_TryLockRepoLockingDisabledUnlockUsesNoOpLocker(t *
 	)
 	mockNoOpLocker.EXPECT().UnlockIfOwnedByPull(expPull.BaseRepo, expProject, expWorkspace, expPull.Num).Return(nil, nil)
 
-	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, false)
+	res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, false, 0)
 	Ok(t, err)
 	Equals(t, true, res.LockAcquired)
 
@@ -226,7 +231,7 @@ func TestDefaultProjectLocker_RepoLocking(t *testing.T) {
 			"enable repo locking",
 			true,
 			func(locker *mocks.MockLocker, noOpLocker *mocks.MockLocker) {
-				locker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+				locker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 					locking.TryLockResponse{
 						LockAcquired: true,
 						CurrLock:     models.ProjectLock{},
@@ -241,7 +246,7 @@ func TestDefaultProjectLocker_RepoLocking(t *testing.T) {
 			"disable repo locking",
 			false,
 			func(locker *mocks.MockLocker, noOpLocker *mocks.MockLocker) {
-				noOpLocker.EXPECT().TryLock(expProject, expWorkspace, expPull, expUser).Return(
+				noOpLocker.EXPECT().TryLockWithTTL(expProject, expWorkspace, expPull, expUser, time.Duration(0)).Return(
 					locking.TryLockResponse{
 						LockAcquired: true,
 						CurrLock:     models.ProjectLock{},
@@ -265,9 +270,59 @@ func TestDefaultProjectLocker_RepoLocking(t *testing.T) {
 				ExecutableName: "atlantis",
 			}
 			tt.setup(mockLocker, mockNoOpLocker)
-			res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, tt.repoLocking)
+			res, err := locker.TryLock(logging.NewNoopLogger(t), expPull, expUser, expWorkspace, expProject, tt.repoLocking, 0)
 			Ok(t, err)
 			Equals(t, true, res.LockAcquired)
 		})
 	}
+}
+
+func TestDefaultProjectLocker_TryLockEvictsExpiredLockAndCleansUp(t *testing.T) {
+	RegisterMockTestingT(t)
+	ctrl := gomock.NewController(t)
+	mockLocker := mocks.NewMockLocker(ctrl)
+	mockDB := dbmocks.NewMockDatabase(ctrl)
+	mockVCS := vcsmocks.NewMockClient()
+	mockWorkingDir := eventmocks.NewMockWorkingDir()
+
+	baseRepo := models.Repo{FullName: "owner/repo"}
+	oldPull := models.PullRequest{Num: 1, BaseRepo: baseRepo}
+	newPull := models.PullRequest{Num: 2, BaseRepo: baseRepo}
+	proj := models.NewProject("owner/repo", "env/dev", "dev")
+	expiredLock := models.ProjectLock{
+		Project:   proj,
+		Pull:      oldPull,
+		Workspace: "default",
+	}
+
+	ttl := 30 * time.Minute
+	mockLocker.EXPECT().TryLockWithTTL(proj, "default", newPull, models.User{}, ttl).Return(
+		locking.TryLockResponse{
+			LockAcquired: true,
+			CurrLock:     models.ProjectLock{Project: proj, Pull: newPull, Workspace: "default"},
+			LockKey:      "key",
+			ExpiredLock:  &expiredLock,
+		},
+		nil,
+	)
+	mockDB.EXPECT().UpdateProjectStatus(oldPull, "default", "env/dev", models.DiscardedPlanStatus).Return(nil)
+	expComment := "**Warning**: The plan for dir: `env/dev` workspace: `default` was **discarded** because the lock expired due to timeout.\n\nTo `apply` this plan you must run `plan` again."
+
+	locker := events.DefaultProjectLocker{
+		Locker:         mockLocker,
+		VCSClient:      mockVCS,
+		ExecutableName: "atlantis",
+		LockExpiryHandler: &events.LockExpiryHandler{
+			WorkingDir: mockWorkingDir,
+			Database:   mockDB,
+			VCSClient:  mockVCS,
+		},
+	}
+
+	logger := logging.NewNoopLogger(t)
+	res, err := locker.TryLock(logger, newPull, models.User{}, "default", proj, true, ttl)
+	Ok(t, err)
+	Equals(t, true, res.LockAcquired)
+	mockWorkingDir.VerifyWasCalledOnce().DeletePlan(logger, baseRepo, oldPull, "default", "env/dev", "dev")
+	mockVCS.VerifyWasCalledOnce().CreateComment(logger, baseRepo, 1, expComment, "")
 }

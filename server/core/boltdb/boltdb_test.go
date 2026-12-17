@@ -1504,3 +1504,130 @@ func TestPullStatus_PlanHashPreservedAcrossLaterResults(t *testing.T) {
 	Equals(t, replanHash, status.Projects[0].PlanHash)
 	b.Close()
 }
+
+func TestLockExpiry_PersistenceRefreshFilteringAndAtomicUnlock(t *testing.T) {
+	db, b := newTestDB()
+	defer cleanupDB(db)
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+	b.SetClock(func() time.Time { return now })
+
+	// Global command lock should never be affected by UnlockExpiredLocks.
+	_, err := b.LockCommand(command.Apply, base)
+	Ok(t, err)
+
+	// Lock with 1h TTL on PR 1.
+	expiringLock := models.ProjectLock{
+		Project:   models.NewProject("owner/repo", "dir1", "p1"),
+		Workspace: "default",
+		Pull:      models.PullRequest{Num: 1, HeadCommit: "sha1", BaseRepo: models.Repo{FullName: "owner/repo"}},
+		User:      models.User{Username: "alice"},
+		Time:      base,
+		ExpiresAt: base.Add(1 * time.Hour),
+	}
+	acquired, curr, err := b.TryLock(expiringLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+	Assert(t, curr.ExpiresAt.Equal(base.Add(1*time.Hour)), "expected ExpiresAt to be stored")
+
+	// Lock without TTL on PR 2.
+	noTTLLock := models.ProjectLock{
+		Project:   models.NewProject("owner/repo", "dir2", "p2"),
+		Workspace: "default",
+		Pull:      models.PullRequest{Num: 2, HeadCommit: "sha2", BaseRepo: models.Repo{FullName: "owner/repo"}},
+		User:      models.User{Username: "bob"},
+		Time:      base,
+	}
+	acquired, _, err = b.TryLock(noTTLLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	// Same PR re-plan refreshes Time, ExpiresAt, User, and Pull.HeadCommit in place.
+	now = base.Add(30 * time.Minute)
+	refreshed := expiringLock
+	refreshed.Time = now
+	refreshed.ExpiresAt = now.Add(1 * time.Hour)
+	refreshed.Pull.HeadCommit = "sha1-v2"
+	refreshed.User.Username = "alice-replan"
+	acquired, curr, err = b.TryLock(refreshed)
+	Ok(t, err)
+	Equals(t, true, acquired)
+	Equals(t, "sha1-v2", curr.Pull.HeadCommit)
+
+	got, err := b.GetLock(expiringLock.Project, "default")
+	Ok(t, err)
+	Assert(t, got != nil, "expected lock to still be active")
+	Equals(t, "sha1-v2", got.Pull.HeadCommit)
+	Equals(t, "alice-replan", got.User.Username)
+	Assert(t, got.ExpiresAt.Equal(base.Add(90*time.Minute)), "expected refreshed ExpiresAt")
+
+	// Different PR cannot acquire while lock is not expired.
+	otherPR := expiringLock
+	otherPR.Pull.Num = 99
+	acquired, curr, err = b.TryLock(otherPR)
+	Ok(t, err)
+	Equals(t, false, acquired)
+	Equals(t, 1, curr.Pull.Num)
+
+	// UnlockIfExpired does nothing before expiry.
+	popped, err := b.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", base.Add(89*time.Minute))
+	Ok(t, err)
+	Assert(t, popped == nil, "should not unlock before expiry")
+
+	// Advance clock to exact expiry boundary (90m).
+	now = base.Add(90 * time.Minute)
+
+	// GetLock and List filter out expired lock.
+	got, err = b.GetLock(expiringLock.Project, "default")
+	Ok(t, err)
+	Assert(t, got == nil, "expected GetLock to filter expired lock")
+
+	listed, err := b.List()
+	Ok(t, err)
+	Equals(t, 1, len(listed))
+	Equals(t, 2, listed[0].Pull.Num)
+
+	// UnlockIfExpired atomically pops expired lock once; second call returns nil.
+	popped, err = b.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", now)
+	Ok(t, err)
+	Assert(t, popped != nil, "expected UnlockIfExpired to return expired lock")
+	Equals(t, 1, popped.Pull.Num)
+
+	poppedAgain, err := b.UnlockIfExpired(expiringLock.Pull.BaseRepo, expiringLock.Project, "default", now)
+	Ok(t, err)
+	Assert(t, poppedAgain == nil, "expected second UnlockIfExpired to return nil")
+
+	// Add another expiring lock and verify UnlockExpiredLocks only removes expired locks.
+	expiring2 := expiringLock
+	expiring2.Project = models.NewProject("owner/repo", "dir3", "p3")
+	expiring2.ExpiresAt = now.Add(-1 * time.Second)
+	acquired, _, err = b.TryLock(expiring2)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	activeLock := expiringLock
+	activeLock.Project = models.NewProject("owner/repo", "dir4", "p4")
+	activeLock.ExpiresAt = now.Add(10 * time.Minute)
+	acquired, _, err = b.TryLock(activeLock)
+	Ok(t, err)
+	Equals(t, true, acquired)
+
+	reaped, err := b.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 1, len(reaped))
+	Equals(t, "dir3", reaped[0].Project.Path)
+
+	// Second UnlockExpiredLocks returns empty.
+	reaped2, err := b.UnlockExpiredLocks(now)
+	Ok(t, err)
+	Equals(t, 0, len(reaped2))
+
+	// Active lock and no-TTL lock remain; global apply lock remains.
+	listed, err = b.List()
+	Ok(t, err)
+	Equals(t, 2, len(listed))
+	cmdLock, err := b.CheckCommandLock(command.Apply)
+	Ok(t, err)
+	Assert(t, cmdLock != nil && cmdLock.IsLocked(), "global apply lock should be unaffected")
+}

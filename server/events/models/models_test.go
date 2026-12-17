@@ -7,6 +7,7 @@ package models_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/runatlantis/atlantis/server/events/models"
 	"github.com/runatlantis/atlantis/server/events/vcs/azuredevops"
@@ -2088,6 +2089,26 @@ func TestNewRepo_GithubCloneURLHost(t *testing.T) {
 			} else {
 				ErrEquals(t, c.expErr, err)
 			}
+		})
+	}
+}
+
+func TestProjectLock_IsExpired(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		expiresAt time.Time
+		exp       bool
+	}{
+		{name: "zero never expires", expiresAt: time.Time{}, exp: false},
+		{name: "future not expired", expiresAt: now.Add(time.Second), exp: false},
+		{name: "exact boundary is expired", expiresAt: now, exp: true},
+		{name: "past is expired", expiresAt: now.Add(-time.Second), exp: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := models.ProjectLock{ExpiresAt: tc.expiresAt}
+			Equals(t, tc.exp, l.IsExpired(now))
 		})
 	}
 }

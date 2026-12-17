@@ -405,3 +405,86 @@ func TestSetupRoutes_APIRoutesRegistered(t *testing.T) {
 		})
 	}
 }
+
+func TestIndex_WithExpiresAt(t *testing.T) {
+	RegisterMockTestingT(t)
+	ctrl := gomock.NewController(t)
+	l := lockMocks.NewMockLocker(ctrl)
+	al := lockMocks.NewMockApplyLocker(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	expiresAt := now.Add(2 * time.Hour)
+	l.EXPECT().List().Return(map[string]models.ProjectLock{
+		"owner/repo/./default/": {
+			Time:      now,
+			ExpiresAt: expiresAt,
+			Pull:      models.PullRequest{Num: 9, Author: "alice"},
+			Project:   models.Project{RepoFullName: "owner/repo", Path: "."},
+			Workspace: "default",
+		},
+	}, nil)
+	al.EXPECT().CheckApplyLock().Return(locking.ApplyCommandLock{}, nil)
+
+	it := tMocks.NewMockTemplateWriter()
+	r := mux.NewRouter()
+	r.NewRoute().Path("/lock").
+		Queries("id", "{id}").Name(server.LockViewRouteName)
+	u, err := url.Parse("https://example.com")
+	Ok(t, err)
+	s := server.Server{
+		Locker:                  l,
+		ApplyLocker:             al,
+		IndexTemplate:           it,
+		Router:                  r,
+		AtlantisVersion:         "v0.0.0",
+		AtlantisURL:             u,
+		Logger:                  logging.NewNoopLogger(t),
+		ProjectCmdOutputHandler: &jobs.NoopProjectOutputHandler{},
+	}
+	req, _ := http.NewRequest("GET", "", bytes.NewBuffer(nil))
+	w := httptest.NewRecorder()
+	s.Index(w, req)
+	it.VerifyWasCalledOnce().Execute(w, web_templates.IndexData{
+		ApplyLock: web_templates.ApplyLockData{
+			Locked:        false,
+			Time:          time.Time{},
+			TimeFormatted: "0001-01-01 00:00:00",
+		},
+		Locks: []web_templates.LockIndexData{
+			{
+				LockPath:           "/lock?id=owner%252Frepo%252F.%252Fdefault%252F",
+				RepoFullName:       "owner/repo",
+				PullNum:            9,
+				Path:               ".",
+				Workspace:          "default",
+				LockedBy:           "alice",
+				Time:               now,
+				TimeFormatted:      now.Format("2006-01-02 15:04:05"),
+				ExpiresAt:          expiresAt,
+				ExpiresAtFormatted: expiresAt.Format("2006-01-02 15:04:05"),
+			},
+		},
+		PullToJobMapping: []jobs.PullInfoWithJobIDs{},
+		AtlantisVersion:  "v0.0.0",
+	})
+	ResponseContains(t, w, http.StatusOK, "")
+}
+
+func TestUserConfig_ParseLockTTL(t *testing.T) {
+	d, err := (server.UserConfig{}).ParseLockTTL()
+	Ok(t, err)
+	Equals(t, time.Duration(0), d)
+
+	d, err = (server.UserConfig{LockTTL: "0s"}).ParseLockTTL()
+	Ok(t, err)
+	Equals(t, time.Duration(0), d)
+
+	d, err = (server.UserConfig{LockTTL: "4h30m"}).ParseLockTTL()
+	Ok(t, err)
+	Equals(t, 4*time.Hour+30*time.Minute, d)
+
+	_, err = (server.UserConfig{LockTTL: "-10m"}).ParseLockTTL()
+	ErrContains(t, "must be non-negative", err)
+
+	_, err = (server.UserConfig{LockTTL: "bogus"}).ParseLockTTL()
+	ErrContains(t, "invalid --lock-ttl", err)
+}

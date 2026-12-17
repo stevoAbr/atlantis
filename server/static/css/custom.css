@@ -244,6 +244,10 @@ tbody {
   font-size: 12px;
 }
 
+.lock-grid.lock-grid-locks {
+  grid-template-columns: auto auto auto auto auto auto auto;
+}
+
 .lock-header {
   display: contents;
   font-weight: bold;

@@ -4,7 +4,9 @@
 package web_templates
 
 import (
+	"bytes"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,14 +15,26 @@ import (
 )
 
 func TestIndexTemplate(t *testing.T) {
-	err := IndexTemplate.Execute(io.Discard, IndexData{
+	var buf bytes.Buffer
+	err := IndexTemplate.Execute(&buf, IndexData{
 		Locks: []LockIndexData{
 			{
-				LockPath:      "lock path",
-				RepoFullName:  "repo full name",
-				PullNum:       1,
-				Path:          "path",
-				Workspace:     "workspace",
+				LockPath:           "lock path",
+				RepoFullName:       "repo full name",
+				PullNum:            1,
+				Path:               "path",
+				Workspace:          "workspace",
+				Time:               time.Now(),
+				TimeFormatted:      "2006-01-02 15:04:05",
+				ExpiresAt:          time.Now().Add(time.Hour),
+				ExpiresAtFormatted: "2006-01-02 16:04:05",
+			},
+			{
+				LockPath:      "lock path 2",
+				RepoFullName:  "repo full name 2",
+				PullNum:       2,
+				Path:          "path2",
+				Workspace:     "workspace2",
 				Time:          time.Now(),
 				TimeFormatted: "2006-01-02 15:04:05",
 			},
@@ -49,21 +63,49 @@ func TestIndexTemplate(t *testing.T) {
 		},
 	})
 	Ok(t, err)
+	rendered := buf.String()
+	Assert(t, strings.Contains(rendered, "2006-01-02 16:04:05"), "expected formatted expiration time in index template")
+	Assert(t, strings.Contains(rendered, `<span class="lock-expires">-</span>`), "expected dash placeholder when expiration is unset")
 }
 
 func TestLockTemplate(t *testing.T) {
-	err := LockTemplate.Execute(io.Discard, LockDetailData{
-		LockKeyEncoded:  "lock key encoded",
-		LockKey:         "lock key",
-		PullRequestLink: "https://example.com",
-		LockedBy:        "locked by",
-		Workspace:       "workspace",
-		AtlantisVersion: "v0.0.0",
-		CleanedBasePath: "/path",
-		RepoOwner:       "repo owner",
-		RepoName:        "repo name",
+	t.Run("without expiration", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := LockTemplate.Execute(&buf, LockDetailData{
+			LockKeyEncoded:  "lock key encoded",
+			LockKey:         "lock key",
+			PullRequestLink: "https://example.com",
+			LockedBy:        "locked by",
+			Workspace:       "workspace",
+			AtlantisVersion: "v0.0.0",
+			CleanedBasePath: "/path",
+			RepoOwner:       "repo owner",
+			RepoName:        "repo name",
+		})
+		Ok(t, err)
+		Assert(t, !strings.Contains(buf.String(), "Expires At:"), "did not expect Expires At row when unset")
 	})
-	Ok(t, err)
+
+	t.Run("with expiration", func(t *testing.T) {
+		var buf bytes.Buffer
+		err := LockTemplate.Execute(&buf, LockDetailData{
+			LockKeyEncoded:     "lock key encoded",
+			LockKey:            "lock key",
+			PullRequestLink:    "https://example.com",
+			LockedBy:           "locked by",
+			Workspace:          "workspace",
+			ExpiresAt:          time.Now().Add(time.Hour),
+			ExpiresAtFormatted: "2006-01-02 16:04:05",
+			AtlantisVersion:    "v0.0.0",
+			CleanedBasePath:    "/path",
+			RepoOwner:          "repo owner",
+			RepoName:           "repo name",
+		})
+		Ok(t, err)
+		rendered := buf.String()
+		Assert(t, strings.Contains(rendered, "Expires At:"), "expected Expires At label")
+		Assert(t, strings.Contains(rendered, "2006-01-02 16:04:05"), "expected formatted expiration time")
+	})
 }
 
 func TestProjectJobsTemplate(t *testing.T) {

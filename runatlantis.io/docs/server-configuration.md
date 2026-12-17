@@ -1226,6 +1226,16 @@ command_titles:
 For complete markdown wording customization, keep using
 `--markdown-template-overrides-dir`.
 
+### `--lock-ttl`
+
+```bash
+atlantis server --lock-ttl="24h"
+# or
+ATLANTIS_LOCK_TTL="24h"
+```
+
+Duration after which PR project locks expire automatically (for example, `24h`, `4h30m`, or `30m`). When a lock expires, Atlantis releases the lock, discards the saved plan, and comments on the pull request. Leave empty or set to `0` (default) to disable lock expiration. Can be overridden per repository or project via `repo_locks.ttl`. See [Lock Expiration (TTL)](locking.md#lock-expiration-ttl) for details.
+
 ### `--locking-db-type`
 
 ```bash

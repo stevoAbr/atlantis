@@ -209,6 +209,47 @@ func TestGetLock_Success(t *testing.T) {
 	ResponseContains(t, w, http.StatusOK, "")
 }
 
+func TestGetLock_WithExpiresAt(t *testing.T) {
+	RegisterMockTestingT(t)
+	ctrl := gomock.NewController(t)
+	l := mocks.NewMockLocker(ctrl)
+	expiresAt := time.Date(2026, 6, 1, 14, 30, 0, 0, time.UTC)
+	l.EXPECT().GetLock("id").Return(&models.ProjectLock{
+		Project:   models.Project{RepoFullName: "owner/repo", Path: "path"},
+		Pull:      models.PullRequest{URL: "url", Author: "lkysow"},
+		Workspace: "workspace",
+		ExpiresAt: expiresAt,
+	}, nil)
+	tmpl := tMocks.NewMockTemplateWriter()
+	atlantisURL, err := url.Parse("https://example.com/basepath")
+	Ok(t, err)
+	lc := controllers.LocksController{
+		Logger:             logging.NewNoopLogger(t),
+		Locker:             l,
+		LockDetailTemplate: tmpl,
+		AtlantisVersion:    "1300135",
+		AtlantisURL:        atlantisURL,
+	}
+	req, _ := http.NewRequest("GET", "", bytes.NewBuffer(nil))
+	req = mux.SetURLVars(req, map[string]string{"id": "id"})
+	w := httptest.NewRecorder()
+	lc.GetLock(w, req)
+	tmpl.VerifyWasCalledOnce().Execute(w, web_templates.LockDetailData{
+		LockKeyEncoded:     "id",
+		LockKey:            "id",
+		RepoOwner:          "owner",
+		RepoName:           "repo",
+		PullRequestLink:    "url",
+		LockedBy:           "lkysow",
+		Workspace:          "workspace",
+		ExpiresAt:          expiresAt,
+		ExpiresAtFormatted: expiresAt.Format("2006-01-02 15:04:05"),
+		AtlantisVersion:    "1300135",
+		CleanedBasePath:    "/basepath",
+	})
+	ResponseContains(t, w, http.StatusOK, "")
+}
+
 func TestDeleteLock_NoLockID(t *testing.T) {
 	t.Log("If there is no lock ID in the request then we should get a 400")
 	req, _ := http.NewRequest("GET", "", bytes.NewBuffer(nil))

@@ -117,6 +117,7 @@ const (
 	APISecretFlag                    = "api-secret"
 	HidePrevPlanComments             = "hide-prev-plan-comments"
 	QuietPolicyChecks                = "quiet-policy-checks"
+	LockTTLFlag                      = "lock-ttl"
 	LockingDBType                    = "locking-db-type"
 	LogLevelFlag                     = "log-level"
 	MarkdownTemplateOverridesDirFlag = "markdown-template-overrides-dir"
@@ -427,6 +428,9 @@ var stringFlags = map[string]stringFlag{
 	},
 	APISecretFlag: {
 		description: "Secret used to validate requests made to the /api/* endpoints. Requires the api or drift-detection experiment for the corresponding routes.",
+	},
+	LockTTLFlag: {
+		description: "Duration after which PR project locks expire (e.g. 24h, 30m). Leave empty or 0 to disable lock expiry.",
 	},
 	LockingDBType: {
 		description:  "The locking database type to use for storing plan and apply locks.",
@@ -1121,6 +1125,9 @@ func (s *ServerCmd) validate(userConfig server.UserConfig) error {
 		return err
 	}
 	if err := userConfig.ValidateTFDownloadMirror(); err != nil {
+		return err
+	}
+	if _, err := userConfig.ParseLockTTL(); err != nil {
 		return err
 	}
 	userConfig.LogLevel = strings.ToLower(userConfig.LogLevel)

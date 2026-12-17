@@ -28,6 +28,7 @@
         <div><strong>Pull Request Link:</strong></div><div><a href="{{.PullRequestLink}}" target="_blank">{{.PullRequestLink}}</a></div>
         <div><strong>Locked By:</strong></div><div>{{.LockedBy}}</div>
         <div><strong>Workspace:</strong></div><div>{{.Workspace}}</div>
+        {{if .ExpiresAtFormatted}}<div><strong>Expires At:</strong></div><div>{{.ExpiresAtFormatted}}</div>{{end}}
       </div>
       <br>
         <a class="button button-primary" id="discardPlanUnlock">Discard Plan & Unlock</a>

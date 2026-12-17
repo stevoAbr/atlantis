@@ -55,13 +55,14 @@
     <p class="title-heading small"><strong>Locks</strong></p>
     {{ $basePath := .CleanedBasePath }}
     {{ if .Locks }}
-    <div class="lock-grid">
+    <div class="lock-grid lock-grid-locks">
     <div class="lock-header">
       <span>Repository</span>
       <span>Project</span>
       <span>Workspace</span>
       <span>Locked By</span>
       <span>Date/Time</span>
+      <span>Expires</span>
       <span>Status</span>
     </div>
     {{ range .Locks }}
@@ -80,6 +81,9 @@
         </a>
         <a class="lock-link" tabindex="-1" href="{{ $basePath }}{{.LockPath}}">
           <span class="lock-datetime">{{.TimeFormatted}}</span>
+        </a>
+        <a class="lock-link" tabindex="-1" href="{{ $basePath }}{{.LockPath}}">
+          <span class="lock-expires">{{if .ExpiresAtFormatted}}{{.ExpiresAtFormatted}}{{else}}-{{end}}</span>
         </a>
         <a class="lock-link" tabindex="-1" href="{{ $basePath }}{{.LockPath}}">
           <span><code>Locked</code></span>

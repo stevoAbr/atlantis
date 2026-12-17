@@ -20,6 +20,7 @@ type lock struct {
 	Revision, Username   string
 	Teams                []string `gorm:"serializer:json"`
 	CreatedAt            time.Time
+	ExpiresAt            *time.Time
 }
 
 type commandLock struct {
@@ -41,11 +42,58 @@ func (s *Store) TryLock(want models.ProjectLock) (bool, models.ProjectLock, erro
 		if _, err := lockPull(tx, p.ID); err != nil {
 			return err
 		}
-		rows, err := loadLocks(tx, tx.Where("project_id IN (?)", projectIDs(tx, want.Pull.BaseRepo, want.Project, want.Workspace)))
-		if err != nil {
+		createdAt := databaseTime(want.Time)
+		if want.Time.IsZero() {
+			createdAt, err = s.nowInTx(tx)
+			if err != nil {
+				return err
+			}
+		}
+		var expiresAt *time.Time
+		if !want.ExpiresAt.IsZero() {
+			t := databaseTime(want.ExpiresAt)
+			expiresAt = &t
+		}
+
+		var existingRows []lock
+		if err := tx.Where("project_id IN (?)", projectIDs(tx, want.Pull.BaseRepo, want.Project, want.Workspace)).Find(&existingRows).Error; err != nil {
 			return err
 		}
-		if len(rows) != 0 {
+		if len(existingRows) != 0 {
+			existing := existingRows[0]
+			if existing.PullID == p.ID {
+				want.Time = createdAt.Local()
+				if expiresAt != nil {
+					want.ExpiresAt = expiresAt.Local()
+				} else {
+					want.ExpiresAt = time.Time{}
+				}
+				updated := tx.Model(&lock{}).
+					Where("project_id = ? AND pull_id = ?", existing.ProjectID, p.ID).
+					Select("revision", "username", "teams", "created_at", "expires_at").
+					Updates(&lock{
+						Revision:  want.Pull.HeadCommit,
+						Username:  want.User.Username,
+						Teams:     want.User.Teams,
+						CreatedAt: createdAt,
+						ExpiresAt: expiresAt,
+					})
+				if updated.Error != nil {
+					return updated.Error
+				}
+				if updated.RowsAffected != 1 {
+					return fmt.Errorf("project lock changed during refresh")
+				}
+				acquired, actual = true, want
+				return nil
+			}
+			rows, err := loadLocks(tx, tx.Where("project_id = ?", existing.ProjectID))
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 {
+				return fmt.Errorf("competing project lock disappeared")
+			}
 			actual = rows[0]
 			return nil
 		}
@@ -53,15 +101,11 @@ func (s *Store) TryLock(want models.ProjectLock) (bool, models.ProjectLock, erro
 		if err != nil {
 			return err
 		}
-		createdAt := databaseTime(want.Time)
-		if want.Time.IsZero() {
-			createdAt, err = databaseNow(tx)
-			if err != nil {
-				return err
-			}
-		}
 		want.Time = createdAt.Local()
-		row := lock{ProjectID: project.ID, RepositoryID: p.RepositoryID, PullID: p.ID, Revision: want.Pull.HeadCommit, Username: want.User.Username, Teams: want.User.Teams, CreatedAt: createdAt}
+		if expiresAt != nil {
+			want.ExpiresAt = expiresAt.Local()
+		}
+		row := lock{ProjectID: project.ID, RepositoryID: p.RepositoryID, PullID: p.ID, Revision: want.Pull.HeadCommit, Username: want.User.Username, Teams: want.User.Teams, CreatedAt: createdAt, ExpiresAt: expiresAt}
 		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
 		if result.Error != nil {
 			return result.Error
@@ -102,8 +146,12 @@ func loadLocks(tx, query *gorm.DB) ([]models.ProjectLock, error) {
 		if err := tx.Where("id = ?", row.ProjectID).Take(&project).Error; err != nil {
 			return nil, err
 		}
+		var expiresAt time.Time
+		if row.ExpiresAt != nil {
+			expiresAt = row.ExpiresAt.Local()
+		}
 		result = append(result, models.ProjectLock{Pull: p, Project: models.NewProject(p.BaseRepo.FullName, project.Directory, project.Name), Workspace: project.Workspace,
-			User: models.User{Username: row.Username, Teams: row.Teams}, Time: row.CreatedAt.Local()})
+			User: models.User{Username: row.Username, Teams: row.Teams}, Time: row.CreatedAt.Local(), ExpiresAt: expiresAt})
 	}
 	return result, nil
 }
@@ -111,11 +159,14 @@ func loadLocks(tx, query *gorm.DB) ([]models.ProjectLock, error) {
 // locks reads and optionally removes the same rows in one transaction. Removal
 // locks each pull through guard, then deletes exactly the rows it returns and
 // discards their project status.
-func (s *Store) locks(where func(*gorm.DB) *gorm.DB, remove bool) ([]models.ProjectLock, error) {
+func (s *Store) locks(where func(*gorm.DB) (*gorm.DB, error), remove bool) ([]models.ProjectLock, error) {
 	var result []models.ProjectLock
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var err error
-		result, err = loadLocks(tx, where(tx))
+		q, err := where(tx)
+		if err != nil {
+			return err
+		}
+		result, err = loadLocks(tx, q)
 		if err != nil {
 			return err
 		}
@@ -156,25 +207,117 @@ func firstLock(locks []models.ProjectLock, err error) (*models.ProjectLock, erro
 }
 
 func (s *Store) List() ([]models.ProjectLock, error) {
-	return s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Model(&lock{}) }, false)
+	return s.locks(func(tx *gorm.DB) (*gorm.DB, error) {
+		now, err := s.nowInTx(tx)
+		if err != nil {
+			return nil, err
+		}
+		return tx.Model(&lock{}).Where("expires_at IS NULL OR expires_at > ?", now), nil
+	}, false)
 }
 
 func (s *Store) GetLockInRepo(repo models.Repo, p models.Project, workspace string) (*models.ProjectLock, error) {
-	return firstLock(s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Where("project_id IN (?)", projectIDs(tx, repo, p, workspace)) }, false))
+	return firstLock(s.locks(func(tx *gorm.DB) (*gorm.DB, error) {
+		now, err := s.nowInTx(tx)
+		if err != nil {
+			return nil, err
+		}
+		return tx.Where("project_id IN (?) AND (expires_at IS NULL OR expires_at > ?)", projectIDs(tx, repo, p, workspace), now), nil
+	}, false))
 }
 
 func (s *Store) UnlockInRepo(repo models.Repo, p models.Project, workspace string) (*models.ProjectLock, error) {
-	return firstLock(s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Where("project_id IN (?)", projectIDs(tx, repo, p, workspace)) }, true))
+	return firstLock(s.locks(func(tx *gorm.DB) (*gorm.DB, error) {
+		return tx.Where("project_id IN (?)", projectIDs(tx, repo, p, workspace)), nil
+	}, true))
 }
 
 func (s *Store) UnlockInRepoIfOwnedByPull(repo models.Repo, p models.Project, workspace string, number int) (*models.ProjectLock, error) {
-	return firstLock(s.locks(func(tx *gorm.DB) *gorm.DB {
-		return tx.Where("project_id IN (?) AND pull_id IN (?)", projectIDs(tx, repo, p, workspace), pullIDs(tx, repo, number))
+	return firstLock(s.locks(func(tx *gorm.DB) (*gorm.DB, error) {
+		return tx.Where("project_id IN (?) AND pull_id IN (?)", projectIDs(tx, repo, p, workspace), pullIDs(tx, repo, number)), nil
 	}, true))
 }
 
 func (s *Store) UnlockByPullInRepo(repo models.Repo, number int) ([]models.ProjectLock, error) {
-	return s.locks(func(tx *gorm.DB) *gorm.DB { return tx.Where("pull_id IN (?)", pullIDs(tx, repo, number)) }, true)
+	return s.locks(func(tx *gorm.DB) (*gorm.DB, error) {
+		return tx.Where("pull_id IN (?)", pullIDs(tx, repo, number)), nil
+	}, true)
+}
+
+func (s *Store) UnlockExpiredLocks(now time.Time) ([]models.ProjectLock, error) {
+	return s.unlockExpired(func(tx *gorm.DB, cutoff time.Time) *gorm.DB {
+		return tx.Model(&lock{}).Where("expires_at IS NOT NULL AND expires_at <= ?", cutoff)
+	}, now)
+}
+
+func (s *Store) UnlockIfExpired(repo models.Repo, p models.Project, workspace string, now time.Time) (*models.ProjectLock, error) {
+	return firstLock(s.unlockExpired(func(tx *gorm.DB, cutoff time.Time) *gorm.DB {
+		return tx.Model(&lock{}).Where("project_id IN (?) AND expires_at IS NOT NULL AND expires_at <= ?", projectIDs(tx, repo, p, workspace), cutoff)
+	}, now))
+}
+
+// unlockExpired removes expired locks matching where at or before now.
+// Under READ COMMITTED isolation, a concurrent TryLock could refresh a
+// candidate lock's expires_at before its governing pull row is locked, so
+// candidate pulls are locked in deterministic order, expired locks are
+// re-queried after locking, and each DELETE re-verifies
+// `expires_at IS NOT NULL AND expires_at <= cutoff`. Only locks actually
+// deleted have their project status marked discarded and are returned.
+func (s *Store) unlockExpired(where func(*gorm.DB, time.Time) *gorm.DB, now time.Time) ([]models.ProjectLock, error) {
+	var removed []models.ProjectLock
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		cutoff := databaseTime(now)
+		if now.IsZero() {
+			var err error
+			cutoff, err = s.nowInTx(tx)
+			if err != nil {
+				return err
+			}
+		}
+
+		var pullIDRows []string
+		if err := where(tx, cutoff).Distinct("pull_id").Order("pull_id").Pluck("pull_id", &pullIDRows).Error; err != nil {
+			return err
+		}
+		if len(pullIDRows) == 0 {
+			return nil
+		}
+		for _, pid := range pullIDRows {
+			if _, err := lockPull(tx, pid); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+
+		candidates, err := loadLocks(tx, where(tx, cutoff).Where("pull_id IN (?)", pullIDRows))
+		if err != nil {
+			return err
+		}
+		for _, held := range candidates {
+			deleted := tx.Where(
+				"project_id IN (?) AND pull_id IN (?) AND expires_at IS NOT NULL AND expires_at <= ?",
+				projectIDs(tx, held.Pull.BaseRepo, held.Project, held.Workspace),
+				pullIDs(tx, held.Pull.BaseRepo, held.Pull.Num),
+				cutoff,
+			).Delete(&lock{})
+			if deleted.Error != nil {
+				return deleted.Error
+			}
+			if deleted.RowsAffected == 0 {
+				continue
+			}
+			if err := tx.Model(&projectStatus{}).
+				Where("pull_id IN (?) AND project_id IN (?)", pullIDs(tx, held.Pull.BaseRepo, held.Pull.Num), projectIDs(tx, held.Pull.BaseRepo, held.Project, held.Workspace)).
+				Update("status", models.DiscardedPlanStatus).Error; err != nil {
+				return err
+			}
+			removed = append(removed, held)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("accessing project locks: %w", err)
+	}
+	return removed, nil
 }
 
 // errRepositoryIdentityRequired rejects lock lookups by repository full name.

@@ -11,6 +11,7 @@ package mocks
 
 import (
 	reflect "reflect"
+	time "time"
 
 	locking "github.com/runatlantis/atlantis/server/core/locking"
 	models "github.com/runatlantis/atlantis/server/events/models"
@@ -86,6 +87,21 @@ func (mr *MockLockerMockRecorder) TryLock(p, workspace, pull, user any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryLock", reflect.TypeOf((*MockLocker)(nil).TryLock), p, workspace, pull, user)
 }
 
+// TryLockWithTTL mocks base method.
+func (m *MockLocker) TryLockWithTTL(p models.Project, workspace string, pull models.PullRequest, user models.User, ttl time.Duration) (locking.TryLockResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryLockWithTTL", p, workspace, pull, user, ttl)
+	ret0, _ := ret[0].(locking.TryLockResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TryLockWithTTL indicates an expected call of TryLockWithTTL.
+func (mr *MockLockerMockRecorder) TryLockWithTTL(p, workspace, pull, user, ttl any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryLockWithTTL", reflect.TypeOf((*MockLocker)(nil).TryLockWithTTL), p, workspace, pull, user, ttl)
+}
+
 // Unlock mocks base method.
 func (m *MockLocker) Unlock(key string) (*models.ProjectLock, error) {
 	m.ctrl.T.Helper()
@@ -114,6 +130,21 @@ func (m *MockLocker) UnlockByPull(repo models.Repo, pullNum int) ([]models.Proje
 func (mr *MockLockerMockRecorder) UnlockByPull(repo, pullNum any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnlockByPull", reflect.TypeOf((*MockLocker)(nil).UnlockByPull), repo, pullNum)
+}
+
+// UnlockExpiredLocks mocks base method.
+func (m *MockLocker) UnlockExpiredLocks() ([]models.ProjectLock, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnlockExpiredLocks")
+	ret0, _ := ret[0].([]models.ProjectLock)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UnlockExpiredLocks indicates an expected call of UnlockExpiredLocks.
+func (mr *MockLockerMockRecorder) UnlockExpiredLocks() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnlockExpiredLocks", reflect.TypeOf((*MockLocker)(nil).UnlockExpiredLocks))
 }
 
 // UnlockIfOwnedByPull mocks base method.

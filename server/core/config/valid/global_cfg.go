@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	version "github.com/hashicorp/go-version"
 	"github.com/runatlantis/atlantis/server/logging"
@@ -219,6 +220,7 @@ type GlobalCfgArgs struct {
 	PolicyCheckEnabled   bool
 	PreWorkflowHooks     []*WorkflowHook
 	PostWorkflowHooks    []*WorkflowHook
+	DefaultLockTTL       time.Duration
 }
 
 func NewGlobalCfgFromArgs(args GlobalCfgArgs) GlobalCfg {
@@ -246,6 +248,10 @@ func NewGlobalCfgFromArgs(args GlobalCfgArgs) GlobalCfg {
 	allowCustomWorkflows := false
 	deleteSourceBranchOnMerge := false
 	repoLocks := DefaultRepoLocks
+	if args.DefaultLockTTL > 0 {
+		ttl := args.DefaultLockTTL
+		repoLocks.TTL = &ttl
+	}
 	customPolicyCheck := false
 	var silencePRComments []string
 	if args.AllowAllRepoSettings {
@@ -382,17 +388,18 @@ func (g GlobalCfg) MergeProjectCfg(log logging.SimpleLogging, repoID string, pro
 				}
 			}
 		case RepoLocksKey:
-			//We check whether the server configured value and repo-root level
-			//config is different. If it is then we change to the more granular.
-			if rCfg.RepoLocks != nil && repoLocks.Mode != rCfg.RepoLocks.Mode {
+			// Merge repo-root level config and then more granular project-level config
+			// field-by-field so setting only ttl preserves inherited mode and vice versa.
+			if rCfg.RepoLocks != nil {
 				log.Debug("overriding server-defined %s with repo settings: [%#v]", RepoLocksKey, rCfg.RepoLocks)
-				repoLocks = *rCfg.RepoLocks
+				repoLocks = mergeRepoLocks(repoLocks, rCfg.RepoLocks)
 			}
-			//Then we check whether the more granular project based config is
-			//different. If it is then we set it.
-			if proj.RepoLocks != nil && repoLocks.Mode != proj.RepoLocks.Mode {
+			if proj.RepoLocks != nil {
 				log.Debug("overriding repo-root-defined %s with repo settings: [%#v]", RepoLocksKey, *proj.RepoLocks)
-				repoLocks = *proj.RepoLocks
+				repoLocks = mergeRepoLocks(repoLocks, proj.RepoLocks)
+			}
+			if repoLocks.Mode == "" {
+				repoLocks.Mode = DefaultRepoLocksMode
 			}
 			log.Debug("merged repoLocks: [%#v]", repoLocks)
 		case PolicyCheckKey:
@@ -513,6 +520,9 @@ func (g GlobalCfg) ValidateRepoCfg(rCfg RepoCfg, repoID string) error {
 			}
 		}
 	}
+	if rCfg.RepoLocks != nil && !slices.Contains(allowedOverrides, RepoLocksKey) {
+		return fmt.Errorf("repo config not allowed to set '%s' key: server-side config needs '%s: [%s]'", RepoLocksKey, AllowedOverridesKey, RepoLocksKey)
+	}
 	for _, p := range rCfg.Projects {
 		if p.WorkflowName != nil && !slices.Contains(allowedOverrides, WorkflowKey) {
 			return fmt.Errorf("repo config not allowed to set '%s' key: server-side config needs '%s: [%s]'", WorkflowKey, AllowedOverridesKey, WorkflowKey)
@@ -631,6 +641,12 @@ func (g GlobalCfg) getMatchingCfg(log logging.SimpleLogging, repoID string) (pla
 			valStr = fmt.Sprintf("[%s]", strings.Join(v, ","))
 		case bool:
 			valStr = fmt.Sprintf("%t", v)
+		case RepoLocks:
+			valStr = fmt.Sprintf("{mode: %q, ttl: %s}", v.Mode, v.EffectiveTTL())
+		case RepoLocksMode:
+			valStr = fmt.Sprintf("%q", v)
+		case AutoDiscoverMode:
+			valStr = fmt.Sprintf("%q", v)
 		default:
 			valStr = "this is a bug"
 		}
@@ -689,8 +705,8 @@ func (g GlobalCfg) getMatchingCfg(log logging.SimpleLogging, repoID string) (pla
 					}
 				case RepoLocksKey:
 					if repo.RepoLocks != nil {
-						toLog[RepoLocksKey] = traceF(i, repo.IDString(), RepoLocksKey, repo.RepoLocks.Mode)
-						repoLocks = *repo.RepoLocks
+						repoLocks = mergeRepoLocks(repoLocks, repo.RepoLocks)
+						toLog[RepoLocksKey] = traceF(i, repo.IDString(), RepoLocksKey, repoLocks)
 					}
 				case PolicyCheckKey:
 					if repo.PolicyCheck != nil {
@@ -720,10 +736,27 @@ func (g GlobalCfg) getMatchingCfg(log logging.SimpleLogging, repoID string) (pla
 		log.Debug("%s", l)
 	}
 	// repoLocking is deprecated and enabled by default, disable repo locks if it is explicitly disabled
+	if repoLocks.Mode == "" {
+		repoLocks.Mode = DefaultRepoLocksMode
+	}
 	if !repoLocking {
 		repoLocks.Mode = RepoLocksDisabledMode
 	}
 	return
+}
+
+func mergeRepoLocks(base RepoLocks, override *RepoLocks) RepoLocks {
+	if override == nil {
+		return base
+	}
+	if override.Mode != "" {
+		base.Mode = override.Mode
+	}
+	if override.TTL != nil {
+		ttl := *override.TTL
+		base.TTL = &ttl
+	}
+	return base
 }
 
 // MatchingRepo returns an instance of Repo which matches a given repoID.

@@ -219,6 +219,36 @@ func (mr *MockDatabaseMockRecorder) UnlockCommand(cmdName any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnlockCommand", reflect.TypeOf((*MockDatabase)(nil).UnlockCommand), cmdName)
 }
 
+// UnlockExpiredLocks mocks base method.
+func (m *MockDatabase) UnlockExpiredLocks(now time.Time) ([]models.ProjectLock, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnlockExpiredLocks", now)
+	ret0, _ := ret[0].([]models.ProjectLock)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UnlockExpiredLocks indicates an expected call of UnlockExpiredLocks.
+func (mr *MockDatabaseMockRecorder) UnlockExpiredLocks(now any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnlockExpiredLocks", reflect.TypeOf((*MockDatabase)(nil).UnlockExpiredLocks), now)
+}
+
+// UnlockIfExpired mocks base method.
+func (m *MockDatabase) UnlockIfExpired(repo models.Repo, project models.Project, workspace string, now time.Time) (*models.ProjectLock, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnlockIfExpired", repo, project, workspace, now)
+	ret0, _ := ret[0].(*models.ProjectLock)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UnlockIfExpired indicates an expected call of UnlockIfExpired.
+func (mr *MockDatabaseMockRecorder) UnlockIfExpired(repo, project, workspace, now any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnlockIfExpired", reflect.TypeOf((*MockDatabase)(nil).UnlockIfExpired), repo, project, workspace, now)
+}
+
 // UnlockIfOwnedByPull mocks base method.
 func (m *MockDatabase) UnlockIfOwnedByPull(project models.Project, workspace string, pullNum int) (*models.ProjectLock, error) {
 	m.ctrl.T.Helper()

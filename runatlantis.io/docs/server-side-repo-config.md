@@ -137,10 +137,12 @@ repos:
   # deprecated: use repo_locks instead
   repo_locking: true
 
-  # repo_locks defines whether the repository would be locked on apply instead of plan, or disabled
-  # Valid values are on_plan (default), on_apply or disabled.
+  # repo_locks defines whether the repository would be locked on apply instead of plan, or disabled,
+  # and optionally sets a lock expiration TTL (e.g. 24h, 30m, or 0s to disable).
+  # Valid mode values are on_plan (default), on_apply or disabled.
   repo_locks:
     mode: on_plan
+    ttl: 24h
 
   # custom_policy_check defines whether policy checking tools besides Conftest are enabled in checks
   # If false (default), only Conftest JSON output is allowed
@@ -667,11 +669,13 @@ If you set a workflow with the key `default`, it will override this.
 
 ```yaml
 mode: on_apply
+ttl: 24h
 ```
 
-| Key  | Type   | Default   | Required | Description                                                                                                                           |
-|------|--------|-----------|----------|---------------------------------------------------------------------------------------------------------------------------------------|
-| mode | `Mode` | `on_plan` | no       | Whether or not repository locks are enabled for this project on plan or apply. Valid values are `disabled`, `on_plan` and `on_apply`. |
+| Key  | Type     | Default     | Required | Description                                                                                                                                                                     |
+|------|----------|-------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| mode | `Mode`   | `on_plan`   | no       | Whether or not repository locks are enabled for this project on plan or apply. Valid values are `disabled`, `on_plan` and `on_apply`.                                           |
+| ttl  | `string` | `--lock-ttl` | no      | Optional Go duration string after which a project lock expires (e.g. `24h`, `30m`). Set to `0s` to explicitly disable expiration. Inherits from `--lock-ttl` when omitted.      |
 
 ### Policies
 

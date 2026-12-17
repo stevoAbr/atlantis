@@ -36,6 +36,19 @@ type Store struct {
 	db    *gorm.DB
 	conn  *sql.DB
 	owner *flock.Flock
+	now   func() time.Time
+}
+
+// SetClock overrides the clock used for expiry checks (intended for tests).
+func (s *Store) SetClock(fn func() time.Time) {
+	s.now = fn
+}
+
+func (s *Store) nowInTx(tx *gorm.DB) (time.Time, error) {
+	if s.now != nil {
+		return databaseTime(s.now()), nil
+	}
+	return databaseNow(tx)
 }
 
 var _ db.Database = (*Store)(nil)

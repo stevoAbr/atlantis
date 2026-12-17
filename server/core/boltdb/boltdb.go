@@ -27,6 +27,27 @@ type BoltDB struct {
 	locksBucketName       []byte
 	pullsBucketName       []byte
 	globalLocksBucketName []byte
+	now                   func() time.Time
+}
+
+// SetClock overrides the clock used for expiry checks (intended for tests).
+func (b *BoltDB) SetClock(fn func() time.Time) {
+	b.now = fn
+}
+
+func (b *BoltDB) currentTime() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func normalizeLockTimes(l *models.ProjectLock) {
+	// need to set it to Local after deserialization due to https://github.com/golang/go/issues/19486
+	l.Time = l.Time.Local()
+	if !l.ExpiresAt.IsZero() {
+		l.ExpiresAt = l.ExpiresAt.Local()
+	}
 }
 
 const (
@@ -159,9 +180,17 @@ func (b *BoltDB) TryLock(newLock models.ProjectLock) (bool, models.ProjectLock, 
 			return nil
 		}
 
-		// otherwise the lock fails, return to caller the run that's holding the lock
+		// otherwise check if the existing lock belongs to the same pull request
 		if err := json.Unmarshal(currLockSerialized, &currLock); err != nil {
 			return fmt.Errorf("failed to deserialize current lock: %w", err)
+		}
+		normalizeLockTimes(&currLock)
+		if currLock.Pull.Num == newLock.Pull.Num && currLock.Pull.BaseRepo.VCSHost == newLock.Pull.BaseRepo.VCSHost {
+			// Same PR re-plan: refresh lock metadata and TTL in place.
+			bucket.Put([]byte(key), newLockSerialized) // nolint: errcheck
+			lockAcquired = true
+			currLock = newLock
+			return nil
 		}
 		lockAcquired = false
 		return nil
@@ -250,16 +279,87 @@ func (b *BoltDB) List() ([]models.ProjectLock, error) {
 		return locks, fmt.Errorf("DB transaction failed: %w", err)
 	}
 
-	// deserialize bytes into the proper objects
+	// deserialize bytes into the proper objects, filtering out expired locks
+	now := b.currentTime()
 	for k, v := range locksBytes {
 		var lock models.ProjectLock
 		if err := json.Unmarshal(v, &lock); err != nil {
 			return locks, fmt.Errorf("failed to deserialize lock at key '%d': %w", k, err)
 		}
+		normalizeLockTimes(&lock)
+		if lock.IsExpired(now) {
+			continue
+		}
 		locks = append(locks, lock)
 	}
 
 	return locks, nil
+}
+
+// UnlockExpiredLocks atomically deletes all locks expired at or before now and
+// returns the deleted locks.
+func (b *BoltDB) UnlockExpiredLocks(now time.Time) ([]models.ProjectLock, error) {
+	var expired []models.ProjectLock
+	err := b.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(b.locksBucketName)
+		var keysToDelete [][]byte
+		c := bucket.Cursor()
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			var lock models.ProjectLock
+			if err := json.Unmarshal(v, &lock); err != nil {
+				return fmt.Errorf("deserializing lock at key %q: %w", string(k), err)
+			}
+			normalizeLockTimes(&lock)
+			if lock.IsExpired(now) {
+				keysToDelete = append(keysToDelete, append([]byte(nil), k...))
+				expired = append(expired, lock)
+			}
+		}
+		for _, k := range keysToDelete {
+			if err := bucket.Delete(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("DB transaction failed: %w", err)
+	}
+	return expired, nil
+}
+
+// UnlockIfExpired atomically deletes the lock for p/workspace only if it is
+// expired at or before now, returning the deleted lock or nil.
+func (b *BoltDB) UnlockIfExpired(_ models.Repo, p models.Project, workspace string, now time.Time) (*models.ProjectLock, error) {
+	var lock models.ProjectLock
+	foundLock := false
+	key := b.lockKey(p, workspace)
+	err := b.db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(b.locksBucketName)
+		serialized := bucket.Get([]byte(key))
+		if serialized == nil {
+			return nil
+		}
+		if err := json.Unmarshal(serialized, &lock); err != nil {
+			return fmt.Errorf("failed to deserialize lock: %w", err)
+		}
+		normalizeLockTimes(&lock)
+		if !lock.IsExpired(now) {
+			return nil
+		}
+		if err := bucket.Delete([]byte(key)); err != nil {
+			return err
+		}
+		foundLock = true
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("DB transaction failed: %w", err)
+	}
+	if foundLock {
+		return &lock, nil
+	}
+	return nil, nil
 }
 
 // LockCommand attempts to create a new lock for a CommandName.
@@ -397,8 +497,10 @@ func (b *BoltDB) GetLock(p models.Project, workspace string) (*models.ProjectLoc
 		return nil, fmt.Errorf("deserializing lock at key %q: %w", key, err)
 	}
 
-	// need to set it to Local after deserialization due to https://github.com/golang/go/issues/19486
-	lock.Time = lock.Time.Local()
+	normalizeLockTimes(&lock)
+	if lock.IsExpired(b.currentTime()) {
+		return nil, nil
+	}
 	return &lock, nil
 }
 

@@ -415,3 +415,187 @@ func TestClientPrefersRepoScopedLocks(t *testing.T) {
 	keyRepo := models.Repo{FullName: "owner/repo"}
 	Equals(t, []models.Repo{repo, repo, keyRepo, keyRepo}, database.repos)
 }
+
+func TestTryLockWithTTL_SetsExpiresAt(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+	ttl := 2 * time.Hour
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	var gotLock models.ProjectLock
+	database.EXPECT().TryLock(gomock.Any()).DoAndReturn(func(lock models.ProjectLock) (bool, models.ProjectLock, error) {
+		gotLock = lock
+		return true, lock, nil
+	})
+
+	resp, err := l.TryLockWithTTL(project, workspace, pull, user, ttl)
+	Ok(t, err)
+	Equals(t, true, resp.LockAcquired)
+	Assert(t, resp.ExpiredLock == nil, "expected no expired lock")
+	Assert(t, gotLock.Time.Equal(now), "expected lock Time == now")
+	Assert(t, gotLock.ExpiresAt.Equal(now.Add(ttl)), "expected ExpiresAt == now + ttl")
+}
+
+func TestTryLockWithTTL_EvictsExpiredLockHeldByAnotherPR(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+	baseRepo := models.Repo{FullName: "owner/repo"}
+	oldPull := models.PullRequest{Num: 1, BaseRepo: baseRepo}
+	newPull := models.PullRequest{Num: 2, BaseRepo: baseRepo}
+
+	expiredLock := models.ProjectLock{
+		Project:   project,
+		Workspace: workspace,
+		Pull:      oldPull,
+		Time:      now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(-1 * time.Hour),
+	}
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	gomock.InOrder(
+		database.EXPECT().TryLock(gomock.Any()).Return(false, expiredLock, nil),
+		database.EXPECT().UnlockIfExpired(baseRepo, project, workspace, now).Return(&expiredLock, nil),
+		database.EXPECT().TryLock(gomock.Any()).DoAndReturn(func(lock models.ProjectLock) (bool, models.ProjectLock, error) {
+			return true, lock, nil
+		}),
+	)
+
+	resp, err := l.TryLockWithTTL(project, workspace, newPull, user, 30*time.Minute)
+	Ok(t, err)
+	Equals(t, true, resp.LockAcquired)
+	Assert(t, resp.ExpiredLock != nil, "expected ExpiredLock to be populated")
+	Equals(t, 1, resp.ExpiredLock.Pull.Num)
+	Equals(t, 2, resp.CurrLock.Pull.Num)
+}
+
+func TestTryLockWithTTL_ReaperAlreadyPoppedExpiredLockRetriesWithoutDuplicateNotification(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+	baseRepo := models.Repo{FullName: "owner/repo"}
+	oldPull := models.PullRequest{Num: 1, BaseRepo: baseRepo}
+	newPull := models.PullRequest{Num: 2, BaseRepo: baseRepo}
+
+	expiredLock := models.ProjectLock{
+		Project:   project,
+		Workspace: workspace,
+		Pull:      oldPull,
+		Time:      now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(-1 * time.Hour),
+	}
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	gomock.InOrder(
+		database.EXPECT().TryLock(gomock.Any()).Return(false, expiredLock, nil),
+		// Reaper already popped it, so UnlockIfExpired returns nil.
+		database.EXPECT().UnlockIfExpired(baseRepo, project, workspace, now).Return(nil, nil),
+		database.EXPECT().TryLock(gomock.Any()).DoAndReturn(func(lock models.ProjectLock) (bool, models.ProjectLock, error) {
+			return true, lock, nil
+		}),
+	)
+
+	resp, err := l.TryLockWithTTL(project, workspace, newPull, user, 30*time.Minute)
+	Ok(t, err)
+	Equals(t, true, resp.LockAcquired)
+	Assert(t, resp.ExpiredLock == nil, "expected nil ExpiredLock so caller does not double-comment")
+}
+
+func TestTryLockWithTTL_ConcurrentRefreshBlocksTakeover(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+	baseRepo := models.Repo{FullName: "owner/repo"}
+	oldPull := models.PullRequest{Num: 1, BaseRepo: baseRepo}
+	newPull := models.PullRequest{Num: 2, BaseRepo: baseRepo}
+
+	expiredLock := models.ProjectLock{
+		Project:   project,
+		Workspace: workspace,
+		Pull:      oldPull,
+		Time:      now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(-1 * time.Hour),
+	}
+	refreshedLock := models.ProjectLock{
+		Project:   project,
+		Workspace: workspace,
+		Pull:      oldPull,
+		Time:      now,
+		ExpiresAt: now.Add(1 * time.Hour),
+	}
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	gomock.InOrder(
+		database.EXPECT().TryLock(gomock.Any()).Return(false, expiredLock, nil),
+		// Owning PR refreshed before UnlockIfExpired ran, so UnlockIfExpired returns nil.
+		database.EXPECT().UnlockIfExpired(baseRepo, project, workspace, now).Return(nil, nil),
+		database.EXPECT().TryLock(gomock.Any()).Return(false, refreshedLock, nil),
+	)
+
+	resp, err := l.TryLockWithTTL(project, workspace, newPull, user, 30*time.Minute)
+	Ok(t, err)
+	Equals(t, false, resp.LockAcquired)
+	Assert(t, resp.ExpiredLock == nil, "expected nil ExpiredLock")
+	Equals(t, 1, resp.CurrLock.Pull.Num)
+}
+
+func TestTryLockWithTTL_ActiveLockHeldByAnotherPRDoesNotEvict(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+	baseRepo := models.Repo{FullName: "owner/repo"}
+	oldPull := models.PullRequest{Num: 1, BaseRepo: baseRepo}
+	newPull := models.PullRequest{Num: 2, BaseRepo: baseRepo}
+
+	activeLock := models.ProjectLock{
+		Project:   project,
+		Workspace: workspace,
+		Pull:      oldPull,
+		Time:      now.Add(-10 * time.Minute),
+		ExpiresAt: now.Add(50 * time.Minute),
+	}
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	// UnlockIfExpired must NOT be called.
+	database.EXPECT().TryLock(gomock.Any()).Return(false, activeLock, nil)
+
+	resp, err := l.TryLockWithTTL(project, workspace, newPull, user, 30*time.Minute)
+	Ok(t, err)
+	Equals(t, false, resp.LockAcquired)
+	Assert(t, resp.ExpiredLock == nil, "expected nil ExpiredLock")
+}
+
+func TestUnlockExpiredLocks(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	database := mocks.NewMockDatabase(ctrl)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).Local()
+
+	l := locking.NewClient(database)
+	l.SetClock(func() time.Time { return now })
+
+	database.EXPECT().UnlockExpiredLocks(now).Return([]models.ProjectLock{pl}, nil)
+	locks, err := l.UnlockExpiredLocks()
+	Ok(t, err)
+	Equals(t, []models.ProjectLock{pl}, locks)
+}
+
+func TestNoOpLocker_TTLAndUnlockExpiredLocks(t *testing.T) {
+	l := locking.NewNoOpLocker()
+	resp, err := l.TryLockWithTTL(project, workspace, pull, user, time.Hour)
+	Ok(t, err)
+	Equals(t, true, resp.LockAcquired)
+	locks, err := l.UnlockExpiredLocks()
+	Ok(t, err)
+	Equals(t, 0, len(locks))
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-version"
 	"github.com/runatlantis/atlantis/server/core/config"
@@ -1529,3 +1530,170 @@ func String(v string) *string { return &v }
 // Bool is a helper routine that allocates a new bool value
 // to store v and returns a pointer to it.
 func Bool(v bool) *bool { return &v }
+
+func Duration(v time.Duration) *time.Duration { return &v }
+
+func TestGlobalCfg_RepoLocksTTLMerging(t *testing.T) {
+	cases := []struct {
+		name           string
+		defaultLockTTL time.Duration
+		gCfg           string
+		rCfg           valid.RepoCfg
+		proj           valid.Project
+		expMode        valid.RepoLocksMode
+		expTTL         time.Duration
+	}{
+		{
+			name:           "inherits server --lock-ttl default",
+			defaultLockTTL: 24 * time.Hour,
+			expMode:        valid.RepoLocksOnPlanMode,
+			expTTL:         24 * time.Hour,
+		},
+		{
+			name:           "server repo config sets only ttl preserving mode",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: /.*/
+  repo_locks:
+    mode: on_apply
+- id: github.com/owner/repo
+  repo_locks:
+    ttl: 4h
+`,
+			expMode: valid.RepoLocksOnApplyMode,
+			expTTL:  4 * time.Hour,
+		},
+		{
+			name:           "server repo config sets only mode preserving server --lock-ttl",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: github.com/owner/repo
+  repo_locks:
+    mode: on_apply
+`,
+			expMode: valid.RepoLocksOnApplyMode,
+			expTTL:  24 * time.Hour,
+		},
+		{
+			name:           "server repo config disables ttl with 0s",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: github.com/owner/repo
+  repo_locks:
+    ttl: 0s
+`,
+			expMode: valid.RepoLocksOnPlanMode,
+			expTTL:  0,
+		},
+		{
+			name:           "atlantis.yaml top-level and project-level partial merging",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: /.*/
+  allowed_overrides: [repo_locks]
+  repo_locks:
+    mode: on_apply
+`,
+			rCfg: valid.RepoCfg{
+				RepoLocks: &valid.RepoLocks{TTL: Duration(6 * time.Hour)},
+			},
+			proj: valid.Project{
+				Dir:       ".",
+				Workspace: "default",
+				RepoLocks: &valid.RepoLocks{TTL: Duration(30 * time.Minute)},
+			},
+			expMode: valid.RepoLocksOnApplyMode,
+			expTTL:  30 * time.Minute,
+		},
+		{
+			name:           "atlantis.yaml project-level sets only mode preserving repo-level ttl",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: /.*/
+  allowed_overrides: [repo_locks]
+`,
+			rCfg: valid.RepoCfg{
+				RepoLocks: &valid.RepoLocks{TTL: Duration(6 * time.Hour)},
+			},
+			proj: valid.Project{
+				Dir:       ".",
+				Workspace: "default",
+				RepoLocks: &valid.RepoLocks{Mode: valid.RepoLocksOnApplyMode},
+			},
+			expMode: valid.RepoLocksOnApplyMode,
+			expTTL:  6 * time.Hour,
+		},
+		{
+			name:           "atlantis.yaml project-level explicitly disables ttl with 0s",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: /.*/
+  allowed_overrides: [repo_locks]
+`,
+			proj: valid.Project{
+				Dir:       ".",
+				Workspace: "default",
+				RepoLocks: &valid.RepoLocks{TTL: Duration(0)},
+			},
+			expMode: valid.RepoLocksOnPlanMode,
+			expTTL:  0,
+		},
+		{
+			name:           "atlantis.yaml override ignored when repo_locks not in allowed_overrides",
+			defaultLockTTL: 24 * time.Hour,
+			gCfg: `
+repos:
+- id: /.*/
+  allowed_overrides: []
+`,
+			rCfg: valid.RepoCfg{
+				RepoLocks: &valid.RepoLocks{TTL: Duration(1 * time.Hour)},
+			},
+			proj: valid.Project{
+				Dir:       ".",
+				Workspace: "default",
+				RepoLocks: &valid.RepoLocks{TTL: Duration(10 * time.Minute)},
+			},
+			expMode: valid.RepoLocksOnPlanMode,
+			expTTL:  24 * time.Hour,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			global := valid.NewGlobalCfgFromArgs(valid.GlobalCfgArgs{
+				DefaultLockTTL: tc.defaultLockTTL,
+			})
+			if tc.gCfg != "" {
+				path := filepath.Join(t.TempDir(), "repos.yaml")
+				Ok(t, os.WriteFile(path, []byte(tc.gCfg), 0600))
+				var err error
+				global, err = (&config.ParserValidator{}).ParseGlobalCfg(path, global)
+				Ok(t, err)
+			}
+			merged := global.MergeProjectCfg(logging.NewNoopLogger(t), "github.com/owner/repo", tc.proj, tc.rCfg)
+			Equals(t, tc.expMode, merged.RepoLocks.Mode)
+			Equals(t, tc.expTTL, merged.RepoLocks.EffectiveTTL())
+		})
+	}
+}
+
+func TestGlobalCfg_ValidateRepoCfg_TopLevelRepoLocksRequiresOverride(t *testing.T) {
+	global := valid.NewGlobalCfgFromArgs(valid.GlobalCfgArgs{})
+	err := global.ValidateRepoCfg(valid.RepoCfg{
+		RepoLocks: &valid.RepoLocks{TTL: Duration(1 * time.Hour)},
+	}, "github.com/owner/repo")
+	ErrContains(t, "repo config not allowed to set 'repo_locks' key", err)
+
+	globalAllowed := valid.NewGlobalCfgFromArgs(valid.GlobalCfgArgs{AllowAllRepoSettings: true})
+	err = globalAllowed.ValidateRepoCfg(valid.RepoCfg{
+		RepoLocks: &valid.RepoLocks{TTL: Duration(1 * time.Hour)},
+	}, "github.com/owner/repo")
+	Ok(t, err)
+}

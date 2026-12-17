@@ -62,6 +62,38 @@ to delete the lock.
 
 Once a plan is discarded, you'll need to run `plan` again prior to running `apply` when you go back to that pull request.
 
+## Lock Expiration (TTL)
+
+By default, PR/project locks remain held until the pull request is merged or closed, or the lock is manually unlocked. You can configure a time-to-live (TTL) so abandoned or stale PR locks expire automatically.
+
+### Server Default
+
+Set `--lock-ttl` (or `ATLANTIS_LOCK_TTL` / YAML `lock-ttl`) using any valid non-negative Go duration string (for example, `24h`, `4h30m`, or `30m`). Leave empty or set to `0` to disable lock expiration by default.
+
+```bash
+atlantis server --lock-ttl="24h"
+```
+
+### Per-Repo and Per-Project Overrides
+
+Override the server default via `repo_locks.ttl` in `repos.yaml` or `atlantis.yaml` (when `repo_locks` is listed in `allowed_overrides`):
+
+```yaml
+repos:
+  - id: github.com/owner/repo
+    repo_locks:
+      ttl: 4h
+```
+
+Setting `ttl: 0s` explicitly disables lock expiration for a repository or project even when a server-wide `--lock-ttl` is configured. Setting only `ttl` preserves the inherited `repo_locks.mode`, and setting only `mode` preserves the inherited `repo_locks.ttl`.
+
+### Expiration Behavior
+
+- **Refresh on re-plan:** Running `plan` again on the pull request currently holding the lock refreshes its timestamp and TTL expiration.
+- **Automatic cleanup:** When a lock expires, Atlantis releases the lock, deletes the saved plan file (both local and external plan store, if configured), marks the project's plan status as discarded, and posts a comment on the pull request noting that the plan was discarded due to lock timeout.
+- **Existing locks:** Changing `--lock-ttl` or `repo_locks.ttl` affects newly acquired or refreshed locks; existing locks keep their stored expiration time.
+- **Scope:** Lock TTL applies only to PR/project locks and does not affect the global apply lock.
+
 ## Relationship to Terraform State Locking
 
 Atlantis does not conflict with [Terraform State Locking](https://developer.hashicorp.com/terraform/language/state/locking). Under the hood, all

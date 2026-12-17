@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/go-version"
 	"github.com/runatlantis/atlantis/server/core/config/valid"
@@ -156,6 +157,8 @@ type ProjectContext struct {
 	DeleteSourceBranchOnMerge bool
 	// Repo locks mode: disabled, on plan or on apply
 	RepoLocksMode valid.RepoLocksMode
+	// RepoLocksTTL is the duration after which a project lock expires. Zero disables lock expiry.
+	RepoLocksTTL time.Duration
 	// RepoConfigFile
 	RepoConfigFile string
 	// UUID for atlantis logs

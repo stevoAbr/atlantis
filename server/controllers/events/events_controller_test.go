@@ -6,6 +6,7 @@ package events_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -314,6 +315,7 @@ func TestPost_GithubCommentNotAllowlisted(t *testing.T) {
 	exp := "repo not allowlisted"
 	Assert(t, strings.Contains(string(body), exp), "exp %q to be contained in %q", exp, string(body))
 	expRepo, _ := models.NewRepo(models.Github, "baxterthehacker/public-repo", "https://github.com/baxterthehacker/public-repo.git", "", "", "")
+	expRepo.DefaultBranch = "main"
 	vcsClient.VerifyWasCalledOnce().CreateComment(
 		Any[logging.SimpleLogging](), Eq(expRepo), Eq(2), Eq("```\nError: This repo is not allowlisted for Atlantis.\n```"), Eq(""))
 }
@@ -979,6 +981,69 @@ func TestPost_PullOpenedOrUpdated(t *testing.T) {
 			cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, models.PullRequest{State: models.ClosedPullState}, models.User{})
 		})
 	}
+}
+
+func TestPost_GithubPullRequestEditedBaseBranchTriggersAutoplan(t *testing.T) {
+	openedJSON, err := os.ReadFile(filepath.Join("testdata", "githubPullRequestOpenedEvent.json"))
+	Ok(t, err)
+
+	makeEditedPayload := func(t *testing.T, changes map[string]any) []byte {
+		t.Helper()
+		var payload map[string]any
+		Ok(t, json.Unmarshal(openedJSON, &payload))
+		payload["action"] = "edited"
+		payload["changes"] = changes
+		out, err := json.Marshal(payload)
+		Ok(t, err)
+		return out
+	}
+
+	t.Run("edited base branch dispatches autoplan", func(t *testing.T) {
+		e, v, _, _, _, cr, _, _, _ := setup(t)
+		e.Parser = &events.EventParser{}
+
+		payload := makeEditedPayload(t, map[string]any{
+			"base": map[string]any{
+				"ref": map[string]any{"from": "stack-1"},
+			},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(githubHeader, "pull_request")
+		When(v.Validate(req, secret)).ThenReturn(payload, nil)
+
+		w := httptest.NewRecorder()
+		e.Post(w, req)
+
+		ResponseContains(t, w, http.StatusOK, "Processing...")
+		baseRepo, _, pull, _ := cr.VerifyWasCalledOnce().RunAutoplanCommand(
+			Any[models.Repo](), Any[models.Repo](), Any[models.PullRequest](), Any[models.User](),
+		).GetCapturedArguments()
+		Equals(t, "main", baseRepo.DefaultBranch)
+		Equals(t, "main", pull.BaseBranch)
+		Equals(t, "main", pull.BaseRepo.DefaultBranch)
+	})
+
+	t.Run("edited title only is ignored", func(t *testing.T) {
+		e, v, _, _, _, cr, _, _, _ := setup(t)
+		e.Parser = &events.EventParser{}
+
+		payload := makeEditedPayload(t, map[string]any{
+			"title": map[string]any{"from": "old title"},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(githubHeader, "pull_request")
+		When(v.Validate(req, secret)).ThenReturn(payload, nil)
+
+		w := httptest.NewRecorder()
+		e.Post(w, req)
+
+		ResponseContains(t, w, http.StatusOK, "Ignoring non-actionable pull request event")
+		cr.VerifyWasCalled(Never()).RunAutoplanCommand(
+			Any[models.Repo](), Any[models.Repo](), Any[models.PullRequest](), Any[models.User](),
+		)
+	})
 }
 
 func TestPost_AzureDevopsServerHeader(t *testing.T) {

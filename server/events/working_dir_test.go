@@ -894,6 +894,76 @@ func TestClone_ReCloneOnBaseChangeForMergeStrategy(t *testing.T) {
 	Equals(t, expCommit, actCommit)
 }
 
+// Test that if the repo is already cloned in merge mode at the same HeadCommit,
+// retargeting BaseBranch to another branch forces a clean re-clone against the
+// new base branch (instead of returning early from the fast path or reuse check).
+func TestClone_ReCloneOnBaseChangeWithSameHeadCommitForMergeStrategy(t *testing.T) {
+	remoteRepoDir := initRepo(t)
+	dataDir := t.TempDir()
+
+	// Create a stacked branch hierarchy: main <- stack-1 <- stack-2.
+	runCmd(t, remoteRepoDir, "git", "checkout", "-b", "stack-1", "main")
+	runCmd(t, remoteRepoDir, "touch", "stack1-file")
+	runCmd(t, remoteRepoDir, "git", "add", "stack1-file")
+	runCmd(t, remoteRepoDir, "git", "commit", "-m", "stack-1 commit")
+
+	runCmd(t, remoteRepoDir, "git", "checkout", "-b", "stack-2", "stack-1")
+	runCmd(t, remoteRepoDir, "touch", "stack2-file")
+	runCmd(t, remoteRepoDir, "git", "add", "stack2-file")
+	runCmd(t, remoteRepoDir, "git", "commit", "-m", "stack-2 commit")
+	headCommit := strings.TrimSpace(runCmd(t, remoteRepoDir, "git", "rev-parse", "HEAD"))
+
+	// Advance main so main has a commit not present on stack-1.
+	runCmd(t, remoteRepoDir, "git", "checkout", "main")
+	runCmd(t, remoteRepoDir, "touch", "main-only-file")
+	runCmd(t, remoteRepoDir, "git", "add", "main-only-file")
+	runCmd(t, remoteRepoDir, "git", "commit", "-m", "main-only commit")
+	mainCommit := strings.TrimSpace(runCmd(t, remoteRepoDir, "git", "rev-parse", "HEAD"))
+
+	logger := logging.NewNoopLogger(t)
+	wd := &events.FileWorkspace{
+		DataDir:                     dataDir,
+		CheckoutMerge:               true,
+		TestingOverrideHeadCloneURL: fmt.Sprintf("file://%s", remoteRepoDir),
+		TestingOverrideBaseCloneURL: fmt.Sprintf("file://%s", remoteRepoDir),
+		GpgNoSigningEnabled:         true,
+	}
+
+	// Initial clone targeting stack-1.
+	cloneDir, err := wd.Clone(logger, models.Repo{}, models.PullRequest{
+		Num:        1,
+		BaseRepo:   models.Repo{},
+		HeadBranch: "stack-2",
+		HeadCommit: headCommit,
+		BaseBranch: "stack-1",
+	}, "default")
+	Ok(t, err)
+	assert.FileExists(t, filepath.Join(cloneDir, "stack2-file"))
+	assert.NoFileExists(t, filepath.Join(cloneDir, "main-only-file"))
+
+	// Place a plan file to verify re-cloning wipes the previous checkout.
+	planFile := filepath.Join(cloneDir, "default.tfplan")
+	_, err = os.Create(planFile)
+	Ok(t, err)
+	assert.FileExists(t, planFile)
+
+	// Retarget PR base branch from stack-1 to main with the exact same HeadCommit.
+	cloneDir, err = wd.Clone(logger, models.Repo{}, models.PullRequest{
+		Num:        1,
+		BaseRepo:   models.Repo{},
+		HeadBranch: "stack-2",
+		HeadCommit: headCommit,
+		BaseBranch: "main",
+	}, "default")
+	Ok(t, err)
+
+	assert.NoFileExists(t, planFile, "plan file should be wiped out by re-clone on base branch change")
+	assert.FileExists(t, filepath.Join(cloneDir, "main-only-file"))
+	assert.FileExists(t, filepath.Join(cloneDir, "stack2-file"))
+	Equals(t, mainCommit, strings.TrimSpace(runCmd(t, cloneDir, "git", "rev-parse", "HEAD^1")))
+	Equals(t, headCommit, strings.TrimSpace(runCmd(t, cloneDir, "git", "rev-parse", "HEAD^2")))
+}
+
 // Test that if the repo is already cloned but is at the wrong commit, but the base has changed
 // we need to reclone
 func TestClone_ReCloneOnErrorAttemptingReuse(t *testing.T) {

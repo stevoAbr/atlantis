@@ -162,12 +162,30 @@ func (a *ApplyCommandRunner) Run(ctx *command.Context, cmd *CommentCommand) {
 		a.pullUpdater.updatePull(ctx, cmd, command.Result{Error: fmt.Errorf("fetching live pull request: %w", err)})
 		return
 	}
+	if livePull.BaseRepo.DefaultBranch != "" {
+		ctx.Pull.BaseRepo.DefaultBranch = livePull.BaseRepo.DefaultBranch
+		pull = ctx.Pull
+	}
 	if livePull.HeadCommit != "" && !cmd.IsForSpecificProject() {
 		ctx.Pull.HeadCommit = livePull.HeadCommit
 		if livePull.BaseBranch != "" {
 			ctx.Pull.BaseBranch = livePull.BaseBranch
 		}
 		pull = ctx.Pull
+	}
+	if currentPull := applyPullWithLiveIdentity(pull, livePull); currentPull.IsTargetingNonDefaultGithubBranch() {
+		err := fmt.Errorf(
+			"cannot run apply on pull request targeting non-default base branch %q (default branch is %q)",
+			currentPull.BaseBranch,
+			currentPull.BaseRepo.DefaultBranch,
+		)
+		ctx.Log.Warn("%s", err)
+		ctx.CommandHasErrors = true
+		if statusErr := a.commitStatusUpdater.UpdateCombined(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull, models.FailedCommitStatus, cmd.CommandName()); statusErr != nil {
+			ctx.Log.Warn("unable to update commit status: %s", statusErr)
+		}
+		a.pullUpdater.updatePull(ctx, cmd, command.Result{Error: err})
+		return
 	}
 
 	// Get the mergeable status before we set any build statuses of our own.
@@ -288,6 +306,10 @@ func (a *ApplyCommandRunner) Run(ctx *command.Context, cmd *CommentCommand) {
 	}
 
 	if a.autoMerger.automergeEnabled(projectCmds) && !cmd.AutoMergeDisabled {
+		if currentPull.IsTargetingNonDefaultGithubBranch() {
+			ctx.Log.Warn("not automerging pull request targeting non-default base branch %q (default branch %q)", currentPull.BaseBranch, currentPull.BaseRepo.DefaultBranch)
+			return
+		}
 		if len(a.disableAutomergeLabel) > 0 {
 			labels, err := a.vcsClient.GetPullLabels(ctx.Log, baseRepo, pull)
 			if err != nil {
@@ -337,6 +359,9 @@ func applyPullWithLiveIdentity(pull models.PullRequest, livePull models.PullRequ
 	}
 	if livePull.BaseBranch != "" {
 		currentPull.BaseBranch = livePull.BaseBranch
+	}
+	if livePull.BaseRepo.DefaultBranch != "" {
+		currentPull.BaseRepo.DefaultBranch = livePull.BaseRepo.DefaultBranch
 	}
 	return currentPull
 }

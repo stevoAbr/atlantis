@@ -547,6 +547,14 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 	if err := a.seedAPIPrBaseBranch(ctx); err != nil {
 		return sanitizeAPIError(ctx, err)
 	}
+	if ctx.Pull.Num > 0 && ctx.Pull.IsTargetingNonDefaultGithubBranch() {
+		return sanitizeAPIError(ctx, fmt.Errorf(
+			"cannot run %s on pull request targeting non-default base branch %q (default branch is %q)",
+			cmdName,
+			ctx.Pull.BaseBranch,
+			ctx.Pull.BaseRepo.DefaultBranch,
+		))
+	}
 
 	// ensure workingDir is present
 	repoDir, err := a.WorkingDir.Clone(ctx.Log, headRepo, ctx.Pull, events.DefaultWorkspace)
@@ -564,7 +572,13 @@ func (a *APIController) apiSetup(ctx *command.Context, cmdName command.Name) (er
 }
 
 func (a *APIController) seedAPIPrBaseBranch(ctx *command.Context) error {
-	if ctx.Pull.Num <= 0 || strings.TrimSpace(ctx.Pull.BaseBranch) != "" || a.LivePullHeadFetcher == nil {
+	if ctx.Pull.Num <= 0 || a.LivePullHeadFetcher == nil {
+		return nil
+	}
+	needsBaseBranch := strings.TrimSpace(ctx.Pull.BaseBranch) == ""
+	needsGithubDefaultBranch := ctx.Pull.BaseRepo.VCSHost.Type == models.Github &&
+		strings.TrimSpace(ctx.Pull.BaseRepo.DefaultBranch) == ""
+	if !needsBaseBranch && !needsGithubDefaultBranch {
 		return nil
 	}
 	livePull, err := a.LivePullHeadFetcher.GetLivePullIdentity(command.ProjectContext{
@@ -577,7 +591,12 @@ func (a *APIController) seedAPIPrBaseBranch(ctx *command.Context) error {
 		return fmt.Errorf("fetching live pull request: %w", err)
 	}
 	if strings.TrimSpace(livePull.BaseBranch) != "" {
-		ctx.Pull.BaseBranch = livePull.BaseBranch
+		if needsBaseBranch || ctx.Pull.BaseRepo.VCSHost.Type == models.Github {
+			ctx.Pull.BaseBranch = livePull.BaseBranch
+		}
+	}
+	if strings.TrimSpace(livePull.BaseRepo.DefaultBranch) != "" {
+		ctx.Pull.BaseRepo.DefaultBranch = livePull.BaseRepo.DefaultBranch
 	}
 	return nil
 }

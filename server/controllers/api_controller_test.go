@@ -1753,6 +1753,140 @@ func TestAPISetup_PRWithoutBaseBranchSeedsLivePRBase(t *testing.T) {
 	Equals(t, "main", capturedCtx.Pull.BaseBranch)
 }
 
+func TestAPISetup_GithubPRDefaultBranchGuard(t *testing.T) {
+	t.Run("rejects plan on github PR targeting non-default base branch", func(t *testing.T) {
+		ac, _, _ := setup(t)
+		workingDir := ac.WorkingDir.(*MockWorkingDir)
+		ac.LivePullHeadFetcher = fakeControllerLivePullHeadFetcher{
+			pull: models.PullRequest{
+				HeadCommit: "abcdef1234567890",
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+		}
+
+		body, _ := json.Marshal(controllers.APIRequest{
+			Repository: "owner/repo",
+			Ref:        "stack-2",
+			Type:       "Github",
+			PR:         42,
+			Projects:   []string{"default"},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(body))
+		req.Header.Set(atlantisTokenHeader, atlantisToken)
+		w := httptest.NewRecorder()
+		ac.Plan(w, req)
+
+		ResponseContains(t, w, http.StatusInternalServerError, `cannot run plan on pull request targeting non-default base branch \"stack-1\" (default branch is \"main\")`)
+		workingDir.VerifyWasCalled(Never()).Clone(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Any[string]())
+	})
+
+	t.Run("rejects plan even when request passes spoofed default base_branch", func(t *testing.T) {
+		ac, _, _ := setup(t)
+		workingDir := ac.WorkingDir.(*MockWorkingDir)
+		ac.LivePullHeadFetcher = fakeControllerLivePullHeadFetcher{
+			pull: models.PullRequest{
+				HeadCommit: "abcdef1234567890",
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+		}
+
+		body, _ := json.Marshal(controllers.APIRequest{
+			Repository: "owner/repo",
+			Ref:        "stack-2",
+			BaseBranch: "main",
+			Type:       "Github",
+			PR:         42,
+			Projects:   []string{"default"},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(body))
+		req.Header.Set(atlantisTokenHeader, atlantisToken)
+		w := httptest.NewRecorder()
+		ac.Plan(w, req)
+
+		ResponseContains(t, w, http.StatusInternalServerError, `cannot run plan on pull request targeting non-default base branch \"stack-1\" (default branch is \"main\")`)
+		workingDir.VerifyWasCalled(Never()).Clone(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Any[string]())
+	})
+
+	t.Run("rejects apply on github PR targeting non-default base branch", func(t *testing.T) {
+		ac, _, _ := setup(t)
+		workingDir := ac.WorkingDir.(*MockWorkingDir)
+		ac.LivePullHeadFetcher = fakeControllerLivePullHeadFetcher{
+			pull: models.PullRequest{
+				HeadCommit: "abcdef1234567890",
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+		}
+
+		body, _ := json.Marshal(controllers.APIRequest{
+			Repository: "owner/repo",
+			Ref:        "stack-2",
+			Type:       "Github",
+			PR:         42,
+			Projects:   []string{"default"},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(body))
+		req.Header.Set(atlantisTokenHeader, atlantisToken)
+		w := httptest.NewRecorder()
+		ac.Apply(w, req)
+
+		ResponseContains(t, w, http.StatusInternalServerError, `cannot run apply on pull request targeting non-default base branch \"stack-1\" (default branch is \"main\")`)
+		workingDir.VerifyWasCalled(Never()).Clone(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Any[string]())
+	})
+
+	t.Run("allows plan on github PR targeting default base branch and propagates DefaultBranch", func(t *testing.T) {
+		ac, projectCommandBuilder, _ := setup(t)
+		repoDir, headCommit := initAPIControllerGitRepo(t)
+		workingDir := ac.WorkingDir.(*MockWorkingDir)
+		When(workingDir.Clone(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Eq(events.DefaultWorkspace))).
+			ThenReturn(repoDir, nil)
+		ac.LivePullHeadFetcher = fakeControllerLivePullHeadFetcher{
+			pull: models.PullRequest{
+				HeadCommit: headCommit,
+				BaseBranch: "main",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+		}
+		var capturedCtx *command.Context
+		When(projectCommandBuilder.BuildPlanCommands(Any[*command.Context](), Any[*events.CommentCommand]())).
+			Then(func(args []Param) ReturnValues {
+				capturedCtx = args[0].(*command.Context)
+				return ReturnValues{[]command.ProjectContext{{CommandName: command.Plan}}, nil}
+			})
+
+		body, _ := json.Marshal(controllers.APIRequest{
+			Repository: "owner/repo",
+			Ref:        "feature",
+			Type:       "Github",
+			PR:         42,
+			Projects:   []string{"default"},
+		})
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(body))
+		req.Header.Set(atlantisTokenHeader, atlantisToken)
+		w := httptest.NewRecorder()
+		ac.Plan(w, req)
+
+		ResponseContains(t, w, http.StatusOK, "")
+		Assert(t, capturedCtx != nil, "expected plan command builder to be called")
+		Equals(t, "main", capturedCtx.Pull.BaseBranch)
+		Equals(t, "main", capturedCtx.Pull.BaseRepo.DefaultBranch)
+	})
+}
+
 func TestAPISetup_PRWithoutBaseBranchSeedsLiveBaseBeforeClone(t *testing.T) {
 	ac, _, _ := setup(t)
 	repoDir, headCommit := initAPIControllerGitRepo(t)

@@ -273,6 +273,92 @@ func TestParseGithubPullEvent_EventType(t *testing.T) {
 	}
 }
 
+func TestParseGithubRepo_DefaultBranch(t *testing.T) {
+	ghRepo := DeepCopy(t, githubtestdata.Repo).(github.Repository)
+	ghRepo.DefaultBranch = new("main")
+
+	r, err := parser.ParseGithubRepo(&ghRepo)
+	Ok(t, err)
+	Equals(t, "main", r.DefaultBranch)
+
+	logger := logging.NewNoopLogger(t)
+	ghPull := DeepCopy(t, githubtestdata.Pull).(github.PullRequest)
+	ghPull.Base.Repo.DefaultBranch = new("main")
+	ghPull.Head.Repo.DefaultBranch = new("main")
+
+	pull, baseRepo, headRepo, err := parser.ParseGithubPull(logger, &ghPull)
+	Ok(t, err)
+	Equals(t, "main", baseRepo.DefaultBranch)
+	Equals(t, "main", headRepo.DefaultBranch)
+	Equals(t, "main", pull.BaseRepo.DefaultBranch)
+}
+
+func TestParseGithubPullEvent_EditedBaseBranch(t *testing.T) {
+	logger := logging.NewNoopLogger(t)
+	cases := []struct {
+		name     string
+		changes  *github.EditChange
+		exp      models.PullRequestEventType
+		draftExp models.PullRequestEventType
+	}{
+		{
+			name: "edited base branch triggers updated pull event",
+			changes: &github.EditChange{
+				Base: &github.EditBase{
+					Ref: &github.EditRef{From: new("stack-1")},
+				},
+			},
+			exp:      models.UpdatedPullEvent,
+			draftExp: models.OtherPullEvent,
+		},
+		{
+			name: "edited title only maps to other pull event",
+			changes: &github.EditChange{
+				Title: &github.EditTitle{From: new("old title")},
+			},
+			exp:      models.OtherPullEvent,
+			draftExp: models.OtherPullEvent,
+		},
+		{
+			name: "edited body only maps to other pull event",
+			changes: &github.EditChange{
+				Body: &github.EditBody{From: new("old body")},
+			},
+			exp:      models.OtherPullEvent,
+			draftExp: models.OtherPullEvent,
+		},
+		{
+			name:     "edited without changes maps to other pull event",
+			changes:  nil,
+			exp:      models.OtherPullEvent,
+			draftExp: models.OtherPullEvent,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			event := DeepCopy(t, githubtestdata.PullEvent).(github.PullRequestEvent)
+			event.Action = new("edited")
+			event.Changes = c.changes
+
+			_, actType, _, _, _, err := parser.ParseGithubPullEvent(logger, &event)
+			Ok(t, err)
+			Equals(t, c.exp, actType)
+
+			event.PullRequest.Draft = new(true)
+			_, draftEvType, _, _, _, err := parser.ParseGithubPullEvent(logger, &event)
+			Ok(t, err)
+			Equals(t, c.draftExp, draftEvType)
+
+			draftParser := parser
+			draftParser.AllowDraftPRs = true
+			_, draftAllowEvType, _, _, _, err := draftParser.ParseGithubPullEvent(logger, &event)
+			Ok(t, err)
+			Equals(t, c.exp, draftAllowEvType)
+		})
+	}
+}
+
 func TestParseGithubPull(t *testing.T) {
 	logger := logging.NewNoopLogger(t)
 	testPull := DeepCopy(t, githubtestdata.Pull).(github.PullRequest)

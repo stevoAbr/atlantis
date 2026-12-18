@@ -84,6 +84,14 @@ autoplan. Then I will be able to apply both plans.
 If multiple projects/dirs/workspaces are configured to be planned automatically,
 then they should all be applied before Atlantis automatically merges the PR.
 
+### GitHub Default Base Branch
+
+For GitHub pull requests, Atlantis only applies and automerges pull requests
+whose base branch matches the repository's default branch. In a GitHub PR stack,
+only the bottom PR targeting the default branch can be applied and automerged;
+once merged, GitHub retargets the next PR to the default branch and Atlantis
+autoplans it.
+
 ## Permissions
 
 The Atlantis VCS user must have the ability to merge pull requests.

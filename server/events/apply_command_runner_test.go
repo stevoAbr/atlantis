@@ -1842,3 +1842,192 @@ func (a assertApplyLockDB) GetPullStatus(pull models.PullRequest) (*models.PullS
 	Assert(a.t, a.locker.HasCommandLock(a.repoFullName, a.pullNum, command.Apply), "expected apply lock during pull status refresh")
 	return a.Database.GetPullStatus(pull)
 }
+
+func TestApplyCommandRunner_RejectsLiveNonDefaultGithubBaseBranch(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  *events.CommentCommand
+	}{
+		{
+			name: "generic apply",
+			cmd:  &events.CommentCommand{Name: command.Apply},
+		},
+		{
+			name: "specific project apply",
+			cmd:  &events.CommentCommand{Name: command.Apply, ProjectName: "projA"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			database := newTestBoltDB(t)
+			head := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			repoWithDefault := testdata.GithubRepo
+			repoWithDefault.DefaultBranch = "main"
+
+			// Initial pull starts targeting "main" with empty DefaultBranch, then live PR
+			// reports retargeted BaseBranch "stack-1" and DefaultBranch "main".
+			initialPull := models.PullRequest{
+				BaseRepo:   testdata.GithubRepo,
+				State:      models.OpenPullState,
+				Num:        testdata.Pull.Num,
+				HeadCommit: head,
+				BaseBranch: "main",
+			}
+			livePull := models.PullRequest{
+				BaseRepo:   repoWithDefault,
+				State:      models.OpenPullState,
+				Num:        testdata.Pull.Num,
+				HeadCommit: head,
+				BaseBranch: "stack-1",
+			}
+			fetcher := &sequenceLivePullIdentityFetcher{identities: []models.PullRequest{livePull}}
+			vcsClient := setup(t, func(tc *TestConfig) {
+				tc.database = database
+				tc.livePullHeadFetcher = fetcher
+			})
+			autoMerger.GlobalAutomerge = true
+			t.Cleanup(func() { autoMerger.GlobalAutomerge = false })
+
+			ctx := &command.Context{
+				User:     testdata.User,
+				Log:      logging.NewNoopLogger(t),
+				Scope:    metricstest.NewLoggingScope(t, logging.NewNoopLogger(t), "atlantis"),
+				Pull:     initialPull,
+				HeadRepo: testdata.GithubRepo,
+				Trigger:  command.CommentTrigger,
+			}
+
+			applyCommandRunner.Run(ctx, c.cmd)
+
+			Equals(t, true, ctx.CommandHasErrors)
+			Equals(t, "main", ctx.Pull.BaseRepo.DefaultBranch)
+			commitUpdater.VerifyWasCalledOnce().UpdateCombined(
+				Any[logging.SimpleLogging](),
+				Eq(ctx.Pull.BaseRepo),
+				Eq(ctx.Pull),
+				Eq(models.FailedCommitStatus),
+				Eq(command.Apply),
+			)
+			_, _, _, comment, _ := vcsClient.VerifyWasCalledOnce().CreateComment(
+				Any[logging.SimpleLogging](),
+				Any[models.Repo](),
+				Eq(initialPull.Num),
+				Any[string](),
+				Eq("apply"),
+			).GetCapturedArguments()
+			Assert(t, strings.Contains(comment, `cannot run apply on pull request targeting non-default base branch "stack-1" (default branch is "main")`), "unexpected comment: %q", comment)
+			projectCommandBuilder.VerifyWasCalled(Never()).BuildApplyCommands(Any[*command.Context](), Any[*events.CommentCommand]())
+			projectCommandRunner.VerifyWasCalled(Never()).Apply(Any[command.ProjectContext]())
+			vcsClient.VerifyWasCalled(Never()).MergePull(Any[logging.SimpleLogging](), Any[models.PullRequest](), Any[models.PullRequestOptions]())
+		})
+	}
+}
+
+func TestApplyCommandRunner_SkipsAutomergeWhenCurrentPullTargetsNonDefaultGithubBranch(t *testing.T) {
+	database := newTestBoltDB(t)
+	head := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	repoMain := testdata.GithubRepo
+	repoMain.DefaultBranch = "main"
+	repoMaster := testdata.GithubRepo
+	repoMaster.DefaultBranch = "master"
+
+	initialPull := models.PullRequest{
+		BaseRepo:   repoMain,
+		State:      models.OpenPullState,
+		Num:        testdata.Pull.Num,
+		HeadCommit: head,
+		BaseBranch: "main",
+	}
+	finalPull := initialPull
+	finalPull.BaseRepo = repoMaster
+
+	fetcher := &sequenceLivePullIdentityFetcher{identities: []models.PullRequest{initialPull, finalPull}}
+	vcsClient := setup(t, func(tc *TestConfig) {
+		tc.database = database
+		tc.livePullHeadFetcher = fetcher
+	})
+	_, err := database.UpdatePullWithResults(initialPull, []command.ProjectResult{plannedProjectResult("dirA", events.DefaultWorkspace, "projA")})
+	Ok(t, err)
+	autoMerger.GlobalAutomerge = true
+	t.Cleanup(func() { autoMerger.GlobalAutomerge = false })
+
+	cmd := &events.CommentCommand{Name: command.Apply, ProjectName: "projA"}
+	ctx := &command.Context{
+		User:     testdata.User,
+		Log:      logging.NewNoopLogger(t),
+		Scope:    metricstest.NewLoggingScope(t, logging.NewNoopLogger(t), "atlantis"),
+		Pull:     initialPull,
+		HeadRepo: repoMain,
+		Trigger:  command.CommentTrigger,
+	}
+	projectCtx := command.ProjectContext{
+		CommandName:       command.Apply,
+		RepoRelDir:        "dirA",
+		Workspace:         events.DefaultWorkspace,
+		ProjectName:       "projA",
+		AutomergeEnabled:  true,
+		ProjectPlanStatus: models.PlannedPlanStatus,
+		Pull:              initialPull,
+	}
+	When(projectCommandBuilder.BuildApplyCommands(ctx, cmd)).ThenReturn([]command.ProjectContext{projectCtx}, nil)
+	When(projectCommandRunner.Apply(projectCtx)).ThenReturn(command.ProjectCommandOutput{ApplySuccess: "applied"})
+
+	applyCommandRunner.Run(ctx, cmd)
+
+	projectCommandRunner.VerifyWasCalledOnce().Apply(projectCtx)
+	vcsClient.VerifyWasCalled(Never()).MergePull(Any[logging.SimpleLogging](), Any[models.PullRequest](), Any[models.PullRequestOptions]())
+}
+
+func TestApplyCommandRunner_PropagatesDefaultBranchAndAutomergesBottomPR(t *testing.T) {
+	database := newTestBoltDB(t)
+	head := "cccccccccccccccccccccccccccccccccccccccc"
+	repoWithDefault := testdata.GithubRepo
+	repoWithDefault.DefaultBranch = "main"
+
+	initialPull := models.PullRequest{
+		BaseRepo:   testdata.GithubRepo,
+		State:      models.OpenPullState,
+		Num:        testdata.Pull.Num,
+		HeadCommit: head,
+		BaseBranch: "main",
+	}
+	livePull := initialPull
+	livePull.BaseRepo = repoWithDefault
+
+	fetcher := &sequenceLivePullIdentityFetcher{identities: []models.PullRequest{livePull, livePull}}
+	vcsClient := setup(t, func(tc *TestConfig) {
+		tc.database = database
+		tc.livePullHeadFetcher = fetcher
+	})
+	_, err := database.UpdatePullWithResults(livePull, []command.ProjectResult{plannedProjectResult("dirA", events.DefaultWorkspace, "projA")})
+	Ok(t, err)
+	autoMerger.GlobalAutomerge = true
+	t.Cleanup(func() { autoMerger.GlobalAutomerge = false })
+
+	cmd := &events.CommentCommand{Name: command.Apply, ProjectName: "projA"}
+	ctx := &command.Context{
+		User:     testdata.User,
+		Log:      logging.NewNoopLogger(t),
+		Scope:    metricstest.NewLoggingScope(t, logging.NewNoopLogger(t), "atlantis"),
+		Pull:     initialPull,
+		HeadRepo: testdata.GithubRepo,
+		Trigger:  command.CommentTrigger,
+	}
+	projectCtx := command.ProjectContext{
+		CommandName:       command.Apply,
+		RepoRelDir:        "dirA",
+		Workspace:         events.DefaultWorkspace,
+		ProjectName:       "projA",
+		AutomergeEnabled:  true,
+		ProjectPlanStatus: models.PlannedPlanStatus,
+		Pull:              livePull,
+	}
+	When(projectCommandBuilder.BuildApplyCommands(ctx, cmd)).ThenReturn([]command.ProjectContext{projectCtx}, nil)
+	When(projectCommandRunner.Apply(projectCtx)).ThenReturn(command.ProjectCommandOutput{ApplySuccess: "applied"})
+
+	applyCommandRunner.Run(ctx, cmd)
+
+	Equals(t, "main", ctx.Pull.BaseRepo.DefaultBranch)
+	vcsClient.VerifyWasCalledOnce().MergePull(Any[logging.SimpleLogging](), Eq(livePull), Any[models.PullRequestOptions]())
+}

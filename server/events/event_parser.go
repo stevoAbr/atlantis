@@ -577,6 +577,12 @@ func (e *EventParser) ParseGithubPullEvent(logger logging.SimpleLogging, pullEve
 		pullEventType = models.OpenedPullEvent
 	case "synchronize":
 		pullEventType = models.UpdatedPullEvent
+	case "edited":
+		if pullEvent.GetChanges().GetBase() != nil {
+			pullEventType = models.UpdatedPullEvent
+		} else {
+			pullEventType = models.OtherPullEvent
+		}
 	case "closed":
 		pullEventType = models.ClosedPullEvent
 	default:
@@ -663,7 +669,12 @@ func (e *EventParser) ParseGithubRepo(ghRepo *github.Repository) (models.Repo, e
 		token = string(content)
 	}
 
-	return models.NewRepo(models.Github, ghRepo.GetFullName(), ghRepo.GetCloneURL(), e.GithubUser, token, e.GithubHostname)
+	repo, err := models.NewRepo(models.Github, ghRepo.GetFullName(), ghRepo.GetCloneURL(), e.GithubUser, token, e.GithubHostname)
+	if err != nil {
+		return models.Repo{}, err
+	}
+	repo.DefaultBranch = ghRepo.GetDefaultBranch()
+	return repo, nil
 }
 
 // ParseGiteaRepo parses the response from the Gitea API endpoint that

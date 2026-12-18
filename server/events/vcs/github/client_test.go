@@ -1550,6 +1550,82 @@ func TestClient_MergePullCorrectMethod(t *testing.T) {
 	}
 }
 
+func TestClient_MergePullDefaultBranchGuard(t *testing.T) {
+	logger := logging.NewNoopLogger(t)
+	jsBytes, err := os.ReadFile("testdata/repo.json")
+	Ok(t, err)
+
+	cases := []struct {
+		name           string
+		baseBranch     string
+		expMergeCalled bool
+		expErr         string
+	}{
+		{
+			name:           "bottom PR targeting default branch merges normally",
+			baseBranch:     "main",
+			expMergeCalled: true,
+		},
+		{
+			name:           "stacked PR targeting non-default base branch is refused without calling merge endpoint",
+			baseBranch:     "stack-1",
+			expMergeCalled: false,
+			expErr:         `cannot merge pull request #1 targeting non-default base branch "stack-1" (default branch is "main")`,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mergeCalled := false
+			testServer := httptest.NewTLSServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.RequestURI {
+					case "/api/v3/repos/runatlantis/atlantis":
+						w.Write(jsBytes) // nolint: errcheck
+					case "/api/v3/repos/runatlantis/atlantis/pulls/1/merge":
+						mergeCalled = true
+						w.Write([]byte(`{"sha":"6dcb09b5b57875f334f61aebed695e2e4193db5e","merged":true,"message":"Pull Request successfully merged"}`)) // nolint: errcheck
+					default:
+						t.Errorf("got unexpected request at %q", r.RequestURI)
+						http.Error(w, "not found", http.StatusNotFound)
+					}
+				}))
+			defer testServer.Close()
+
+			testServerURL, err := url.Parse(testServer.URL)
+			Ok(t, err)
+			client, err := github.New(testServerURL.Host, &github.UserCredentials{"user", "pass", ""}, github.Config{}, 0, logging.NewNoopLogger(t))
+			Ok(t, err)
+			defer disableSSLVerification()()
+
+			err = client.MergePull(
+				logger,
+				models.PullRequest{
+					BaseRepo: models.Repo{
+						FullName: "runatlantis/atlantis",
+						Owner:    "runatlantis",
+						Name:     "atlantis",
+						VCSHost: models.VCSHost{
+							Type:     models.Github,
+							Hostname: "github.com",
+						},
+					},
+					BaseBranch: c.baseBranch,
+					Num:        1,
+				},
+				models.PullRequestOptions{},
+			)
+
+			Equals(t, c.expMergeCalled, mergeCalled)
+			if c.expErr == "" {
+				Ok(t, err)
+			} else {
+				ErrEquals(t, c.expErr, err)
+			}
+		})
+	}
+}
+
 func TestClient_GetFileContent(t *testing.T) {
 	logger := logging.NewNoopLogger(t)
 	repo := models.Repo{

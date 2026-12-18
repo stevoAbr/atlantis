@@ -717,6 +717,25 @@ func (c *DefaultCommandRunner) validateCtxAndComment(ctx *command.Context, comma
 		return false
 	}
 
+	if ctx.Pull.IsTargetingNonDefaultGithubBranch() && commandName != command.Unlock && commandName != command.Version {
+		ctx.Log.Info("ignoring %q command on github pull request targeting non-default base branch %q (default branch %q)", commandName, ctx.Pull.BaseBranch, ctx.Pull.BaseRepo.DefaultBranch)
+		if commandName == command.Autoplan {
+			return false
+		}
+		if shouldComment {
+			msg := fmt.Sprintf(
+				"Atlantis commands can't be run on pull requests targeting non-default base branch `%s` (default branch is `%s`). Wait until this PR targets `%s`.",
+				ctx.Pull.BaseBranch,
+				ctx.Pull.BaseRepo.DefaultBranch,
+				ctx.Pull.BaseRepo.DefaultBranch,
+			)
+			if err := c.VCSClient.CreateComment(ctx.Log, ctx.Pull.BaseRepo, ctx.Pull.Num, msg, ""); err != nil {
+				ctx.Log.Err("unable to comment: %s", err)
+			}
+		}
+		return false
+	}
+
 	repo := c.GlobalCfg.MatchingRepo(ctx.Pull.BaseRepo.ID())
 	if !repo.BranchMatches(ctx.Pull.BaseBranch) {
 		ctx.Log.Info("command was run on a pull request which doesn't match base branches")

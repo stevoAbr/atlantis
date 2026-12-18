@@ -31,6 +31,7 @@ import (
 	"github.com/runatlantis/atlantis/server/events/models/testdata"
 	vcsmocks "github.com/runatlantis/atlantis/server/events/vcs/mocks"
 	. "github.com/runatlantis/atlantis/testing"
+	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
 	"go.uber.org/mock/gomock"
 )
 
@@ -2986,4 +2987,157 @@ func TestRunCommentCommand_VarFileOutsideAllowlistRejectedForEveryCommand(t *tes
 				Eq("```\nvar file path /etc/passwd is not allowed by the current allowlist: []\n```"), Eq(""))
 		})
 	}
+}
+
+func TestRunAutoplanCommand_NonDefaultGithubBaseBranch(t *testing.T) {
+	t.Run("stacked github PR is silently skipped", func(t *testing.T) {
+		vcsClient := setup(t)
+		ch.DisableAutoplanLabel = "no-autoplan"
+		repo := testdata.GithubRepo
+		repo.DefaultBranch = "main"
+		pull := testdata.Pull
+		pull.BaseRepo = repo
+		pull.BaseBranch = "stack-1"
+		pull.State = models.OpenPullState
+
+		ch.RunAutoplanCommand(repo, repo, pull, testdata.User)
+
+		vcsClient.VerifyWasCalled(Never()).CreateComment(Any[logging.SimpleLogging](), Any[models.Repo](), Any[int](), Any[string](), Any[string]())
+		vcsClient.VerifyWasCalled(Never()).GetPullLabels(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest]())
+		commitUpdater.VerifyWasCalled(Never()).UpdateCombined(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Any[models.CommitStatus](), Any[command.Name]())
+		commitUpdater.VerifyWasCalled(Never()).UpdateCombinedCount(Any[logging.SimpleLogging](), Any[models.Repo](), Any[models.PullRequest](), Any[models.CommitStatus](), Any[command.Name](), Any[models.ProjectCounts]())
+		projectCommandBuilder.VerifyWasCalled(Never()).BuildAutoplanCommands(Any[*command.Context]())
+		verifyPreHooksRan(t, false)
+	})
+
+	t.Run("bottom github PR targeting default branch runs autoplan", func(t *testing.T) {
+		setup(t)
+		tmp := t.TempDir()
+		When(workingDir.GetPullDir(Any[models.Repo](), Any[models.PullRequest]())).ThenReturn(tmp, nil)
+		repo := testdata.GithubRepo
+		repo.DefaultBranch = "main"
+		pull := testdata.Pull
+		pull.BaseRepo = repo
+		pull.BaseBranch = "main"
+		pull.State = models.OpenPullState
+
+		ch.RunAutoplanCommand(repo, repo, pull, testdata.User)
+
+		verifyPreHooksRan(t, true)
+		projectCommandBuilder.VerifyWasCalledOnce().BuildAutoplanCommands(Any[*command.Context]())
+	})
+
+	t.Run("non-github PR targeting non-default branch still runs autoplan", func(t *testing.T) {
+		setup(t)
+		tmp := t.TempDir()
+		When(workingDir.GetPullDir(Any[models.Repo](), Any[models.PullRequest]())).ThenReturn(tmp, nil)
+		repo := testdata.GitlabRepo
+		repo.DefaultBranch = "main"
+		pull := testdata.Pull
+		pull.BaseRepo = repo
+		pull.BaseBranch = "stack-1"
+		pull.State = models.OpenPullState
+
+		ch.RunAutoplanCommand(repo, repo, pull, testdata.User)
+
+		verifyPreHooksRan(t, true)
+		projectCommandBuilder.VerifyWasCalledOnce().BuildAutoplanCommands(Any[*command.Context]())
+	})
+}
+
+func TestRunCommentCommand_NonDefaultGithubBaseBranch(t *testing.T) {
+	expectedComment := "Atlantis commands can't be run on pull requests targeting non-default base branch `stack-1` (default branch is `main`). Wait until this PR targets `main`."
+
+	for _, tc := range []struct {
+		name string
+		cmd  *events.CommentCommand
+	}{
+		{name: "plan", cmd: &events.CommentCommand{Name: command.Plan}},
+		{name: "apply", cmd: &events.CommentCommand{Name: command.Apply}},
+		{name: "policy_check", cmd: &events.CommentCommand{Name: command.PolicyCheck}},
+		{name: "import", cmd: &events.CommentCommand{Name: command.Import}},
+		{name: "state_rm", cmd: &events.CommentCommand{Name: command.State, SubName: "rm"}},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			vcsClient := setup(t)
+			repo := testdata.GithubRepo
+			repo.DefaultBranch = "main"
+			var pull github.PullRequest
+			modelPull := models.PullRequest{
+				BaseRepo:   repo,
+				BaseBranch: "stack-1",
+				State:      models.OpenPullState,
+				Num:        testdata.Pull.Num,
+			}
+			When(githubGetter.GetPullRequest(Any[logging.SimpleLogging](), Eq(repo), Eq(testdata.Pull.Num))).ThenReturn(&pull, nil)
+			When(eventParsing.ParseGithubPull(Any[logging.SimpleLogging](), Eq(&pull))).ThenReturn(modelPull, repo, repo, nil)
+
+			ch.RunCommentCommand(repo, nil, nil, testdata.User, testdata.Pull.Num, tc.cmd)
+
+			vcsClient.VerifyWasCalledOnce().CreateComment(
+				Any[logging.SimpleLogging](), Eq(repo), Eq(modelPull.Num), Eq(expectedComment), Eq(""))
+			verifyPreHooksRan(t, false)
+		})
+	}
+
+	t.Run("allows unlock on stacked github PR", func(t *testing.T) {
+		vcsClient := setup(t)
+		repo := testdata.GithubRepo
+		repo.DefaultBranch = "main"
+		var pull github.PullRequest
+		modelPull := models.PullRequest{
+			BaseRepo:   repo,
+			BaseBranch: "stack-1",
+			State:      models.OpenPullState,
+			Num:        testdata.Pull.Num,
+		}
+		When(githubGetter.GetPullRequest(Any[logging.SimpleLogging](), Eq(repo), Eq(testdata.Pull.Num))).ThenReturn(&pull, nil)
+		When(eventParsing.ParseGithubPull(Any[logging.SimpleLogging](), Eq(&pull))).ThenReturn(modelPull, repo, repo, nil)
+
+		ch.RunCommentCommand(repo, nil, nil, testdata.User, testdata.Pull.Num, &events.CommentCommand{Name: command.Unlock})
+
+		verifyPreHooksRan(t, true)
+		deleteLockCommand.VerifyWasCalledOnce().DeleteLocksByPull(Any[logging.SimpleLogging](), Eq(repo), Eq(testdata.Pull.Num))
+		vcsClient.VerifyWasCalledOnce().CreateComment(
+			Any[logging.SimpleLogging](), Eq(repo), Eq(testdata.Pull.Num),
+			Eq("All Atlantis locks for this PR have been unlocked and plans discarded"), Eq("unlock"))
+	})
+
+	t.Run("allows version on stacked github PR", func(t *testing.T) {
+		setup(t)
+		repo := testdata.GithubRepo
+		repo.DefaultBranch = "main"
+		var pull github.PullRequest
+		modelPull := models.PullRequest{
+			BaseRepo:   repo,
+			BaseBranch: "stack-1",
+			State:      models.OpenPullState,
+			Num:        testdata.Pull.Num,
+		}
+		When(githubGetter.GetPullRequest(Any[logging.SimpleLogging](), Eq(repo), Eq(testdata.Pull.Num))).ThenReturn(&pull, nil)
+		When(eventParsing.ParseGithubPull(Any[logging.SimpleLogging](), Eq(&pull))).ThenReturn(modelPull, repo, repo, nil)
+
+		ch.RunCommentCommand(repo, nil, nil, testdata.User, testdata.Pull.Num, &events.CommentCommand{Name: command.Version})
+
+		verifyPreHooksRan(t, true)
+	})
+
+	t.Run("allows plan on non-github PR targeting non-default branch", func(t *testing.T) {
+		setup(t)
+		repo := testdata.GitlabRepo
+		repo.DefaultBranch = "main"
+		modelPull := models.PullRequest{
+			BaseRepo:   repo,
+			BaseBranch: "stack-1",
+			State:      models.OpenPullState,
+			Num:        testdata.Pull.Num,
+		}
+		mr := &gitlab.MergeRequest{}
+		When(gitlabGetter.GetMergeRequest(Any[logging.SimpleLogging](), Eq(repo.FullName), Eq(testdata.Pull.Num))).ThenReturn(mr, nil)
+		When(eventParsing.ParseGitlabMergeRequest(Eq(mr), Eq(repo))).ThenReturn(modelPull)
+
+		ch.RunCommentCommand(repo, &repo, nil, testdata.User, testdata.Pull.Num, &events.CommentCommand{Name: command.Plan})
+
+		verifyPreHooksRan(t, true)
+	})
 }

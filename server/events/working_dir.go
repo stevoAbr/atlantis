@@ -135,12 +135,16 @@ func (w *FileWorkspace) Clone(logger logging.SimpleLogging, headRepo models.Repo
 
 	// Fast path: if the directory already exists and is at the right commit,
 	// verify under a READ lock so we don't block concurrent plan operations.
-	// isBranchAtTargetRef only runs "git rev-parse" which is read-only.
+	// isBranchAtTargetRef and remoteHasBranch only run read-only git commands.
 	if _, err := os.Stat(cloneDir); err == nil {
 		gitReadUnlockFn := w.gitReadLock(cloneDir)
 		isUpToDate, err := w.isBranchAtTargetRef(logger, c, p.HeadCommit)
+		hasBaseBranch := true
+		if err == nil && isUpToDate && w.CheckoutMerge && p.Num > 0 {
+			hasBaseBranch = w.remoteHasBranch(logger, c, p.BaseBranch)
+		}
 		gitReadUnlockFn()
-		if err == nil && isUpToDate {
+		if err == nil && isUpToDate && hasBaseBranch {
 			logger.Info("repo is at correct commit %q so will not re-clone (fast path)", p.HeadCommit)
 			return cloneDir, nil
 		}
@@ -174,6 +178,11 @@ func (w *FileWorkspace) attemptReuseCloneDir(logger logging.SimpleLogging, c wra
 		return false, nil
 	}
 	logger.Debug("clone directory '%s' already exists, checking if it's at the right commit", cloneDir)
+
+	if w.CheckoutMerge && c.pr.Num > 0 && !w.remoteHasBranch(logger, c, c.pr.BaseBranch) {
+		logger.Info("repo appears to have changed base branch, must reclone")
+		return false, nil
+	}
 
 	isUpToDate, err := w.isBranchAtTargetRef(logger, c, c.pr.HeadCommit)
 	if err != nil {

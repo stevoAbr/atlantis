@@ -1085,6 +1085,10 @@ func (g *Client) MergePull(logger logging.SimpleLogging, pull models.PullRequest
 		return fmt.Errorf("fetching repo info: %w", err)
 	}
 
+	if defaultBranch := repo.GetDefaultBranch(); defaultBranch != "" && pull.BaseBranch != "" && pull.BaseBranch != defaultBranch {
+		return fmt.Errorf("cannot merge pull request #%d targeting non-default base branch %q (default branch is %q)", pull.Num, pull.BaseBranch, defaultBranch)
+	}
+
 	const (
 		defaultMergeMethod = "merge"
 		rebaseMergeMethod  = "rebase"

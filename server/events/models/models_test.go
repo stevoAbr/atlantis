@@ -2091,3 +2091,117 @@ func TestNewRepo_GithubCloneURLHost(t *testing.T) {
 		})
 	}
 }
+
+func TestPullRequest_IsTargetingNonDefaultGithubBranch(t *testing.T) {
+	cases := []struct {
+		name string
+		pull models.PullRequest
+		exp  bool
+	}{
+		{
+			name: "github PR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+			exp: true,
+		},
+		{
+			name: "github PR targeting default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "main",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "github PR with empty default branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "github PR with empty base branch",
+			pull: models.PullRequest{
+				BaseBranch: "",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Github},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "gitlab MR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Gitlab},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "bitbucket cloud PR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.BitbucketCloud},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "bitbucket server PR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.BitbucketServer},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "azure devops PR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.AzureDevops},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+		{
+			name: "gitea PR targeting non-default base branch",
+			pull: models.PullRequest{
+				BaseBranch: "stack-1",
+				BaseRepo: models.Repo{
+					VCSHost:       models.VCSHost{Type: models.Gitea},
+					DefaultBranch: "main",
+				},
+			},
+			exp: false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			Equals(t, c.exp, c.pull.IsTargetingNonDefaultGithubBranch())
+		})
+	}
+}

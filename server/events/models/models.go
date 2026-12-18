@@ -79,6 +79,9 @@ type Repo struct {
 	SanitizedCloneURL string
 	// VCSHost is where this repo is hosted.
 	VCSHost VCSHost
+	// DefaultBranch is the repository's default branch name when supplied by the
+	// VCS provider (e.g. "main").
+	DefaultBranch string
 }
 
 // ID returns the atlantis ID for this repo.
@@ -252,6 +255,15 @@ type PullRequest struct {
 	State PullRequestState
 	// BaseRepo is the repository that the pull request will be merged into.
 	BaseRepo Repo
+}
+
+// IsTargetingNonDefaultGithubBranch reports whether this is a GitHub pull
+// request whose base branch differs from the base repository's default branch.
+func (p PullRequest) IsTargetingNonDefaultGithubBranch() bool {
+	return p.BaseRepo.VCSHost.Type == Github &&
+		p.BaseRepo.DefaultBranch != "" &&
+		p.BaseBranch != "" &&
+		p.BaseBranch != p.BaseRepo.DefaultBranch
 }
 
 // PullRequestOptions is used to set optional paralmeters for PullRequest

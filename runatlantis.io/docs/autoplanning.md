@@ -44,6 +44,14 @@ This scenario can happen if:
 * Atlantis restarts
 * You are running multiple Atlantis instances behind a load balancer
 
+## GitHub Pull Request Stacks
+
+For GitHub repositories, Atlantis only runs plans and applies on pull requests whose base branch matches the repository's default branch:
+
+* Pull requests targeting a non-default base branch (higher PRs in a stack) are silently skipped during autoplanning with no PR comment, commit status, or locks.
+* Manual comment commands (`plan`, `apply`, `policy_check`, `import`, `state rm`) on pull requests targeting a non-default base branch are rejected with an explanatory comment; `unlock` and `version` remain allowed.
+* When the bottom PR in a stack merges and GitHub retargets the next PR's base branch to the default branch (`pull_request` `edited` webhook with a base branch change), Atlantis automatically triggers autoplanning on that PR.
+
 ## Customizing
 
 If you would like to customize how Atlantis determines which directory to run in
